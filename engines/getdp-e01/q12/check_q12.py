@@ -3,18 +3,36 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
-import tempfile
-from pathlib import Path
+import re
 import sys
+import tempfile
 import time
+from contextlib import ExitStack
+from pathlib import Path
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from getdp_tables import floats_in, node_count
 
 LEVELS = {"1": "ff_f1", "0.5": "ff_f0p5", "0.25": "ff_f0p25"}
+Q12 = Path(__file__).resolve().parent
+ACCEPTANCE = Q12.parents[2] / "validation/ACCEPTED-ARTIFACTS.md"
+AUDITED_PREFIX = "engines/getdp-e01/q12/results/run-r1"
+PROVENANCE = "run_provenance.json"
+DECK = ("case.geo", "case.pro", "unipolar.pro", "force.pro", "boundary_force.py")
+TOOLS = ("gmsh", "getdp")
+AUDITED_FILES = (
+    "case.msh", "case.pro", "unipolar.pro", "force.pro", "v_init.pos",
+    "gmsh.log", "laplace.log", "getdp.log", "F_vol.dat", "I_vol.dat",
+    "monitor_I.dat", "monitor_Q.dat", "run_complete",
+    "mesh_info.txt", "Q_rho.dat", "I_wire_boundary.dat",
+    *(f"{name}{suffix}.dat" for name in ("F_MST", "I_boundary", "F_flux_y")
+      for suffix in ("", "_1", "_2", "_3", "_4", "_5")),
+)
+RUN_FILES = tuple(dict.fromkeys((*DECK, *AUDITED_FILES)))
 STEPS = 600
 LOCK_TIMEOUT_S = 1.0
 LOCK_RETRY_S = 0.05
@@ -55,9 +73,23 @@ def refinement(coarse, medium, fine):
                         and (not oscillatory or spread <= 0.03)))
 
 
+def compatible_levels(meshes):
+    if any(level not in meshes or "error" in meshes[level]
+           or meshes[level].get("factor") != level for level in LEVELS):
+        return False
+    levels = [meshes[level] for level in LEVELS]
+    nodes = [mesh.get("exported_nodes", 0) for mesh in levels]
+    hashes = {mesh.get("mesh_sha256") for mesh in levels}
+    fingerprints = [mesh.get("input_fingerprints") for mesh in levels]
+    return (0 < nodes[0] < nodes[1] < nodes[2]
+            and None not in hashes and len(hashes) == len(LEVELS)
+            and fingerprints[0] is not None
+            and all(value == fingerprints[0] for value in fingerprints))
+
+
 def score(meshes):
-    ready = all(level in meshes and "error" not in meshes[level] for level in LEVELS)
-    prerequisites = dict(complete_and_settled=ready and all(
+    ready = compatible_levels(meshes)
+    prerequisites = dict(compatible_refinement_levels=ready, complete_and_settled=ready and all(
         meshes[level]["settle_i"] <= 0.005 and meshes[level]["settle_q"] <= 0.005
         for level in LEVELS), finest_current=None, refinement=None, identities=None)
     result = dict(verdict="INCONCLUSIVE", prerequisites=prerequisites, meshes=meshes)
@@ -115,30 +147,99 @@ def shared_lock(lock):
             time.sleep(min(LOCK_RETRY_S, remaining))
 
 
-def load_mesh(folder):
-    try:
-        lock_path = folder / ".run.lock"
-        try:
-            lock = lock_path.open("rb")
-        except FileNotFoundError:
-            lock = lock_path.open("ab")
-        with lock:
-            return read_mesh(folder) if shared_lock(lock) else {"error": "run in progress"}
-    except (OSError, ValueError) as exc:
-        return {"error": str(exc)}
+def file_hash(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def run_inputs(folder, gmsh, getdp):
+    return {
+        **{name: file_hash(folder / name) for name in DECK},
+        "gmsh": file_hash(Path(gmsh)),
+        "getdp": file_hash(Path(getdp)),
+    }
+
+
+def record_run(folder, factor, gmsh, getdp, inputs, mesh_sha256):
+    if run_inputs(folder, gmsh, getdp) != inputs:
+        raise ValueError("Deck or solver changed during the run")
+    files = {name: file_hash(folder / name) for name in RUN_FILES}
+    if any(files[name] != inputs[name] for name in DECK):
+        raise ValueError("Deck changed during the run")
+    if files["case.msh"] != mesh_sha256:
+        raise ValueError("Mesh changed after generation")
+    atomic_write(folder / PROVENANCE, json.dumps({
+        "factor": factor, "tools": {name: inputs[name] for name in TOOLS}, "files": files,
+    }) + "\n")
+
+
+def verified_level(folder, factor, accepted):
+    marker = folder / PROVENANCE
+    if marker.exists() or marker.is_symlink():
+        record = json.loads(marker.read_text())
+        if not isinstance(record, dict) or record.get("factor") != factor:
+            raise ValueError("Provenance factor does not match the refinement level")
+        tools, expected = record.get("tools"), record.get("files")
+        if (not isinstance(tools, dict) or set(tools) != set(TOOLS)
+                or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
+                       for value in tools.values()) or not isinstance(expected, dict)):
+            raise ValueError("Invalid run provenance")
+        required = RUN_FILES
+    else:
+        tools = None
+        expected = {name: accepted.get(f"{AUDITED_PREFIX}/{LEVELS[factor]}/{name}")
+                    for name in AUDITED_FILES}
+        required = AUDITED_FILES
+
+    for name in required:
+        if not expected.get(name) or file_hash(folder / name) != expected[name]:
+            raise ValueError(f"Missing or mismatched provenance for {name}")
+
+    mesh = read_mesh(folder)
+    with (folder / "case.msh").open("rb") as file:
+        for line in file:
+            if line.strip() == b"$Nodes":
+                nodes = int(file.readline())
+                break
+        else:
+            raise ValueError("Missing mesh node section")
+    if nodes <= 0:
+        raise ValueError("Invalid mesh node count")
+
+    fingerprints = ({"audit": "run-r1"} if tools is None else
+                    {"deck": {name: expected[name] for name in DECK}, "tools": tools})
+    return dict(mesh, factor=factor, exported_nodes=nodes, mesh_sha256=expected["case.msh"],
+                input_fingerprints=fingerprints)
 
 
 def load_snapshot(folder):
-    with (folder / ".snapshot.lock").open("ab") as lock:
-        if shared_lock(lock):
-            return {level: load_mesh(folder / mesh) for level, mesh in LEVELS.items()}
-        return {level: {"error": "run in progress"} for level in LEVELS}
+    try:
+        with ExitStack() as locks:
+            for path in (folder / ".snapshot.lock",
+                         *(folder / name / ".run.lock" for name in LEVELS.values())):
+                lock = locks.enter_context(path.open("rb"))
+                if not shared_lock(lock):
+                    raise ValueError("run in progress")
+            accepted = dict(re.findall(r"^\| `([^`]+)` \| `([0-9a-f]{64})` \|",
+                                       ACCEPTANCE.read_text(), re.MULTILINE))
+            meshes = {}
+            for factor, name in LEVELS.items():
+                try:
+                    meshes[factor] = verified_level(folder / name, factor, accepted)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"Factor {factor}: {exc}") from exc
+            if not compatible_levels(meshes):
+                raise ValueError("Expected three distinct refinement levels with matching deck "
+                                 "and tools and increasing mesh node counts")
+            return meshes
+    except (OSError, ValueError) as exc:
+        return {level: {"error": str(exc)} for level in LEVELS}
 
 
 def read_mesh(folder):
     runtime = float((folder / "run_complete").read_text())
     nodes = node_count((folder / "mesh_info.txt").read_text())
-    if not nodes or not math.isfinite(runtime):
+    if nodes is None or nodes <= 0 or not math.isfinite(runtime) or runtime < 0:
         raise ValueError("Invalid mesh or run metadata")
     fx, fy, _ = final(folder, "F_vol", 3)
     mst_x, mst_y, _ = final(folder, "F_MST", 3)
@@ -180,6 +281,9 @@ def markdown(result):
         numbers = [f"{mesh[key]:.7g}" for key in ("fx", "fy", "mst_y", "flux_y", "i_wire")]
         numbers += [f"{mesh[key]:.4%}" for key in ("settle_i", "settle_q")]
         lines.append("| " + " | ".join([level, str(mesh["nodes"]), f"{mesh['runtime_s']:g}", *numbers]) + " |")
+    errors = {mesh["error"] for mesh in result["meshes"].values() if "error" in mesh}
+    if errors:
+        lines.extend(("", *sorted(errors)))
     for label, checks in (("Prerequisites", result["prerequisites"]), ("Criteria", result.get("criteria", {}))):
         if checks:
             lines += ["", f"| {label} | Met |", "|---|---|"]

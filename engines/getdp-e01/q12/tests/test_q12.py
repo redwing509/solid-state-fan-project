@@ -1,7 +1,9 @@
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 
 import pytest
@@ -16,7 +18,10 @@ from boundary_force import main as write_boundary_forces
 @pytest.fixture
 def good():
     return {level: dict(fx=1e-6, fy=0.0144023, mst_y=0.0144, flux_y=0.0144,
-                        i_wire=CURRENT, settle_i=0, settle_q=0) for level in LEVELS}
+                        i_wire=CURRENT, settle_i=0, settle_q=0, factor=level,
+                        exported_nodes=nodes, mesh_sha256=f"{nodes:064x}",
+                        input_fingerprints={"audit": "run-r1"})
+            for nodes, level in enumerate(LEVELS, 1)}
 
 
 def test_good(good):
@@ -111,31 +116,6 @@ def test_nonpositive_order(good, coarse, medium, order):
     assert result["verdict"] == "INCONCLUSIVE"
 
 
-def test_mesh_run_in_progress(tmp_path, monkeypatch):
-    monkeypatch.setattr(check_q12, "LOCK_TIMEOUT_S", 0.01)
-    with (tmp_path / ".run.lock").open("wb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        mesh = check_q12.load_mesh(tmp_path)
-    assert mesh == {"error": "run in progress"}
-    result = score({"1": mesh})
-    assert result["verdict"] == "INCONCLUSIVE"
-    assert "run in progress" in check_q12.markdown(result)
-
-
-def test_mesh_read_holds_shared_lock(tmp_path, monkeypatch):
-    def read_mesh(folder):
-        with (folder / ".run.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return {"nodes": 1}
-
-    monkeypatch.setattr(check_q12, "read_mesh", read_mesh)
-    assert check_q12.load_mesh(tmp_path) == {"nodes": 1}
-    with (tmp_path / ".run.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
 def test_settle_uses_last_sixty_intervals():
     assert settle_change([2] * (STEPS - 61) + [1] * 61) == 0
     assert settle_change([2] * (STEPS - 60) + [1] * 60) == 1
@@ -222,12 +202,129 @@ def test_negative_order():
     assert grid["passed"]
 
 
-def test_snapshot_holds_shared_lock(tmp_path, monkeypatch):
-    def load_mesh(folder):
-        with (folder.parent / ".snapshot.lock").open("rb") as lock:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return folder.name
+@pytest.fixture
+def audited_snapshot(tmp_path, monkeypatch):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / ".snapshot.lock").touch()
+    entries = []
+    for nodes, name in enumerate(LEVELS.values(), 1):
+        folder = snapshot / name
+        folder.mkdir()
+        (folder / ".run.lock").touch()
+        files = dict.fromkeys(check_q12.RUN_FILES, "0 0\n")
+        files.update({
+            "case.msh": f"$Nodes\n{nodes}\n$EndNodes\n",
+            "mesh_info.txt": f"Info : {nodes} nodes 1 elements\n",
+            "run_complete": "1\n",
+            "F_vol.dat": "0 0 0.0144 0\n",
+            "I_vol.dat": f"0 {CURRENT}\n",
+            "monitor_I.dat": "0 1\n" * STEPS,
+            "monitor_Q.dat": "0 1\n" * STEPS,
+        })
+        for suffix in ("", "_1", "_2", "_3", "_4", "_5"):
+            files[f"F_MST{suffix}.dat"] = "0 0 0.0144 0\n"
+            files[f"F_flux_y{suffix}.dat"] = "0 0.0144\n"
+        for file, data in files.items():
+            (folder / file).write_text(data)
+        for file in check_q12.AUDITED_FILES:
+            digest = hashlib.sha256(files[file].encode()).hexdigest()
+            entries.append(f"| `{check_q12.AUDITED_PREFIX}/{name}/{file}` | `{digest}` |")
+    manifest = tmp_path / "ACCEPTED-ARTIFACTS.md"
+    manifest.write_text("\n".join(entries))
+    monkeypatch.setattr(check_q12, "ACCEPTANCE", manifest)
+    return snapshot
 
-    monkeypatch.setattr(check_q12, "load_mesh", load_mesh)
-    assert check_q12.load_snapshot(tmp_path) == LEVELS
+
+@pytest.mark.parametrize("lock_name", (".snapshot.lock", "ff_f0p5/.run.lock"))
+def test_snapshot_run_in_progress(audited_snapshot, monkeypatch, lock_name):
+    monkeypatch.setattr(check_q12, "LOCK_TIMEOUT_S", 0.01)
+    with (audited_snapshot / lock_name).open("wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = score(check_q12.load_snapshot(audited_snapshot))
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "run in progress" in check_q12.markdown(result)
+
+
+def test_snapshot_holds_shared_locks(audited_snapshot, monkeypatch):
+    verified_level = check_q12.verified_level
+
+    def verify(folder, factor, accepted):
+        for lock_path in (audited_snapshot / ".snapshot.lock",
+                          *(audited_snapshot / name / ".run.lock" for name in LEVELS.values())):
+            with lock_path.open("rb") as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return verified_level(folder, factor, accepted)
+
+    monkeypatch.setattr(check_q12, "verified_level", verify)
+    assert score(check_q12.load_snapshot(audited_snapshot))["verdict"] == "PASS"
+
+
+def test_audited_snapshot_rejects_copied_medium(audited_snapshot):
+    meshes = check_q12.load_snapshot(audited_snapshot)
+    assert score(meshes)["verdict"] == "PASS"
+    meshes["0.5"] = meshes["0.25"]
+    assert score(meshes)["verdict"] == "INCONCLUSIVE"
+    shutil.copytree(audited_snapshot / LEVELS["0.25"], audited_snapshot / LEVELS["0.5"],
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns(".run.lock"))
+    result = score(check_q12.load_snapshot(audited_snapshot))
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "Factor 0.5" in result["meshes"]["0.5"]["error"]
+
+
+def test_audited_snapshot_rejects_replaced_boundary_table(audited_snapshot):
+    medium = audited_snapshot / LEVELS["0.5"]
+    (medium / "F_MST.dat").write_text("0 0 0.0145 0\n")
+    result = score(check_q12.load_snapshot(audited_snapshot))
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "F_MST.dat" in result["meshes"]["0.5"]["error"]
+
+
+@pytest.mark.parametrize("change", ("factor", "tools", "deck", "duplicate", "missing", "table"))
+def test_generated_snapshot_rejects_incompatible_medium(audited_snapshot, tmp_path, change):
+    gmsh, getdp = tmp_path / "gmsh", tmp_path / "getdp"
+    gmsh.write_text("gmsh")
+    getdp.write_text("getdp")
+
+    def record(factor, folder):
+        inputs = check_q12.run_inputs(folder, gmsh, getdp)
+        mesh_hash = check_q12.file_hash(folder / "case.msh")
+        check_q12.record_run(folder, factor, gmsh, getdp, inputs, mesh_hash)
+
+    for factor, name in LEVELS.items():
+        record(factor, audited_snapshot / name)
+    assert score(check_q12.load_snapshot(audited_snapshot))["verdict"] == "PASS"
+
+    medium = audited_snapshot / LEVELS["0.5"]
+    if change == "factor":
+        record("0.25", medium)
+    elif change == "tools":
+        getdp.write_text("other getdp")
+        record("0.5", medium)
+    elif change == "deck":
+        (medium / "case.geo").write_text("other geometry")
+        record("0.5", medium)
+    elif change == "duplicate":
+        for name in ("case.msh", "mesh_info.txt"):
+            shutil.copyfile(audited_snapshot / LEVELS["0.25"] / name, medium / name)
+        record("0.5", medium)
+    elif change == "missing":
+        (medium / check_q12.PROVENANCE).unlink()
+    elif change == "table":
+        (medium / "F_vol.dat").write_text("0 0 0.0145 0\n")
+
+    assert score(check_q12.load_snapshot(audited_snapshot))["verdict"] == "INCONCLUSIVE"
+
+
+def test_record_run_rejects_changed_mesh(audited_snapshot, tmp_path):
+    gmsh, getdp = tmp_path / "gmsh", tmp_path / "getdp"
+    gmsh.write_text("gmsh")
+    getdp.write_text("getdp")
+    medium = audited_snapshot / LEVELS["0.5"]
+    inputs = check_q12.run_inputs(medium, gmsh, getdp)
+    mesh_hash = check_q12.file_hash(medium / "case.msh")
+    shutil.copyfile(audited_snapshot / LEVELS["0.25"] / "case.msh", medium / "case.msh")
+
+    with pytest.raises(ValueError, match="Mesh changed after generation"):
+        check_q12.record_run(medium, "0.5", gmsh, getdp, inputs, mesh_hash)
+    assert not (medium / check_q12.PROVENANCE).exists()
