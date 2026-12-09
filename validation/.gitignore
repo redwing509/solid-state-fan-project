@@ -4,3 +4,6 @@ sources/*.png
 sources/*.txt
 runs/
 target/
+UQ_SUMMARY.*
+VMB13_SUMMARY.*
+*.lock

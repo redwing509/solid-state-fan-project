@@ -87,7 +87,10 @@ fn with_test_dir(test: impl FnOnce(&std::path::Path) -> Result<()>) -> Result<()
 
 fn versions() -> Result<()> {
     use std::io::{BufRead, BufReader};
-    let header = BufReader::new(fs::File::open("/workspace/fan-q12/case/40000/V")?);
+    // Path of an OpenFOAM field file whose header names the version; override with Q12_OPENFOAM_FIELD.
+    let field = std::env::var("Q12_OPENFOAM_FIELD")
+        .unwrap_or_else(|_| "/workspace/fan-q12/case/40000/V".to_owned());
+    let header = BufReader::new(fs::File::open(field)?);
     let foam = header
         .lines()
         .take(10)

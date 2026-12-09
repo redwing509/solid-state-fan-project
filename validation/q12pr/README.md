@@ -4,9 +4,16 @@ Run from the checkout root. The runner uses Rust 1.89 or later, Poppler
 `pdftocairo`, `sha256sum`, and the pinned Gmsh and GetDP binaries. Cargo
 builds with the standard library only.
 
+Pinned paths: Gmsh 4.15.2 and GetDP 3.5.0 are expected at the absolute paths
+in `GMSH` and `GETDP` (`src/run.rs`), and their SHA-256 values are frozen in
+`TOOLS` and `validation/VERSIONS.md`. To run elsewhere, install those exact
+versions, edit the two paths, and keep the hashes (a different binary is
+refused). `q12pr versions` also reads an OpenFOAM field header (default
+`/workspace/fan-q12/case/40000/V`, override with `Q12_OPENFOAM_FIELD`).
+
 ```sh
 export RUSTUP_TOOLCHAIN=1.89.0
-export CARGO_TARGET_DIR=/workspace/fan-q12/pr-fix1/target
+export CARGO_TARGET_DIR="$PWD/validation/q12pr/target"
 cargo build --offline --release --manifest-path validation/q12pr/Cargo.toml
 q12pr="$CARGO_TARGET_DIR/release/q12pr"
 "$q12pr" extract

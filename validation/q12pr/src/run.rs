@@ -629,7 +629,7 @@ pub fn validation_setup(d: u32, voltage: f64) -> Solve {
 }
 
 fn trial_residual(sample: Sample, target: f64) -> Option<f64> {
-    sample.settled().then(|| sample.current - target)
+    sample.settled().then_some(sample.current - target)
 }
 
 pub fn calibrate(
