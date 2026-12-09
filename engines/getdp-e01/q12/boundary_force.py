@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from itertools import combinations
-from math import hypot, isfinite, sqrt
+from math import hypot, isfinite
 from pathlib import Path
 
 BOUNDARIES = {1: "wire", 2: "plate", 3: "inlet", 4: "outlet", 5: "symmetry"}
@@ -70,15 +70,18 @@ def integrate(nodes, edges, triangles, field, charge, eps0, mobility):
         xa, ya = nodes[a]
         xb, yb = nodes[b]
         length = hypot(xb - xa, yb - ya)
+        if region == 1:
+            third, = (node for node in triangles[eid] if node not in (a, b))
+            xc, yc = nodes[third]
+            nx, ny = (yb - ya) / length, (xa - xb) / length
+            if nx * (xc - xa) + ny * (yc - ya) > 0:
+                nx, ny = -nx, -ny
+        else:
+            nx, ny = NORMALS[region]
+        en = ex * nx + ey * ny
         half_e2 = 0.5 * (ex * ex + ey * ey)
         for t, weight in QUADRATURE:
-            x, y = (1 - t) * xa + t * xb, (1 - t) * ya + t * yb
-            if region == 1:
-                radius = sqrt(x * x + y * y)
-                nx, ny = -x / radius, -y / radius
-            else:
-                nx, ny = NORMALS[region]
-            en = ex * nx + ey * ny
+            y = (1 - t) * ya + t * yb
             rho = (1 - t) * qa + t * qb
             terms = (eps0 * (ex * en - half_e2 * nx),
                      eps0 * (ey * en - half_e2 * ny), mobility * rho * en, y * rho * en)

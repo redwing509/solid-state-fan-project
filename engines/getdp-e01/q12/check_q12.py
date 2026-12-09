@@ -35,10 +35,11 @@ def refinement(coarse, medium, fine):
     oscillatory = first * second < 0
     p = math.log2(abs(first / second)) if first * second > 0 else None
     richardson = gci = None
-    if p is not None and p > 0.5 and fine:
+    if p is not None and p > 0:
         correction = second / (2**p - 1)
-        richardson = fine + correction
         gci = 1.25 * relative(correction, fine)
+        if p > 0.5:
+            richardson = fine + correction
     spread = relative(max(coarse, medium, fine) - min(coarse, medium, fine), fine)
     change = relative(second, fine)
     return dict(p=p, richardson=richardson, gci_fine=gci,

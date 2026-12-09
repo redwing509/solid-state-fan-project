@@ -20,7 +20,11 @@ for factor in $FACTORS; do
     cd "$dest"
     flock -n 9
     start=$SECONDS
-    rm -f -- ./*.dat v_init.pos case.msh case.res run_complete
+    rm -f -- run_complete v_init.pos case.msh case.res \
+      monitor_{I,Q}.dat {I_emitter,I_collector,Q_rho,I_vol}.dat {v,e,r}_probe.dat \
+      v_laplace_probe.dat {v,e,r,I}_r{002,005,01,02,05}.dat \
+      F_vol.dat force_{field,charge}.dat I_wire_boundary.dat \
+      {F_MST,I_boundary,F_flux_y}{,_{1..5}}.dat
     sed 's|Include "../unipolar.pro"|Include "unipolar.pro"|' "$ROOT/freefan.pro" > case.pro
     ln -sfn "$ROOT/../unipolar.pro" unipolar.pro
     ln -sfn "$ROOT/force.pro" force.pro

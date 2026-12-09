@@ -8,6 +8,7 @@ import pytest
 Q12 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q12))
 from check_q12 import CURRENT, LEVELS, STEPS, refinement, score, settle_change
+from boundary_force import main as write_boundary_forces
 
 
 @pytest.fixture
@@ -73,14 +74,31 @@ def test_richardson_and_gci():
     assert grid["passed"]
 
 
-def test_oscillation_and_low_order():
+def test_oscillation():
     grid = refinement(1.025, 0.99, 1)
     assert grid["oscillatory"]
     assert grid["richardson"] is None
     assert not grid["passed"]
-    grid = refinement(1.021, 1.01, 1)
-    assert grid["p"] < 0.5
+
+
+def test_low_order_gci_is_required(good):
+    for mesh, factor in zip(good.values(), (1.021, 1.01, 1)):
+        mesh["fy"] *= factor
+    result = score(good)
+    grid = result["refinement"]
+    assert grid["p"] == pytest.approx(0.1375, abs=0.0001)
+    assert grid["gci_fine"] == pytest.approx(0.125)
     assert grid["richardson"] is None
+    assert not grid["passed"]
+    assert result["verdict"] == "INCONCLUSIVE"
+
+
+def test_zero_order():
+    grid = refinement(1 + 2 / 64, 1 + 1 / 64, 1)
+    assert grid["p"] == 0
+    assert grid["richardson"] is None
+    assert grid["gci_fine"] is None
+    assert grid["passed"]
 
 
 def test_settle_uses_last_sixty_intervals():
@@ -103,3 +121,57 @@ def test_geometry_matches_block_mesh_dict():
               re.findall(r"^(rw|H|xmin|xmax)\s*=\s*([^;]+);", geo, re.M)}
     assert actual == pytest.approx(dict(rw=wire_top[1] * scale, H=max(y) * scale,
                                         xmin=min(x) * scale, xmax=max(x) * scale))
+
+
+def test_boundary_force_tables(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # Fluid is [0, 3] × [0, 2] minus the unit right triangle at the wire.
+    # Numbering gives the first candidate wire normal the inward orientation.
+    Path("case.msh").write_text("""$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+5
+1 1 0 0
+2 3 0 0
+3 3 2 0
+4 0 2 0
+5 0 1 0
+$EndNodes
+$Elements
+8
+1 1 2 5 5 1 2
+2 1 2 4 4 2 3
+3 1 2 2 2 3 4
+4 1 2 3 3 4 5
+5 1 2 1 1 5 1
+6 2 2 6 6 1 2 3
+7 2 2 6 6 1 3 4
+8 2 2 6 6 1 4 5
+$EndElements
+""")
+    # GetDP triangle rows for E = (0, 2) and rho = 1 + 2y.
+    Path("force_field.dat").write_text(
+        "2 6 1 3 3 0 0 2 0 0 0 0 0 0 0 2 0 0 2 0 0 2 0\n"
+        "2 7 1 3 0 0 2 2 0 0 0 0 0 0 0 2 0 0 2 0 0 2 0\n"
+        "2 8 1 0 0 0 2 1 0 0 0 0 0 0 0 2 0 0 2 0 0 2 0\n"
+    )
+    Path("force_charge.dat").write_text(
+        "2 6 1 3 3 0 0 2 0 0 0 0 0 0 1 1 5\n"
+        "2 7 1 3 0 0 2 2 0 0 0 0 0 0 1 5 5\n"
+        "2 8 1 0 0 0 2 1 0 0 0 0 0 0 1 5 3\n"
+    )
+    write_boundary_forces()
+
+    def values(name):
+        return tuple(map(float, Path(f"{name}.dat").read_text().split()[1:]))
+
+    eps0 = 8.854e-12
+    # The wire has n ds = (-1, -1). The symmetry edge has n ds = (0, -2).
+    assert values("F_MST_1") == pytest.approx((2 * eps0, -2 * eps0, 0), abs=1e-24)
+    assert values("I_wire_boundary") == pytest.approx((4 * 1.8e-4,))
+    assert values("F_flux_y_1") == pytest.approx((-7 / 3,))
+    assert values("F_MST_5") == pytest.approx((0, -4 * eps0, 0), abs=1e-24)
+    assert values("F_flux_y_5") == (0,)
+    # The divergence theorem gives integral(2 + 8y) over the modeled half only.
+    assert values("F_flux_y") == pytest.approx((173 / 3,))
