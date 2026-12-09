@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 import sys
 import time
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from getdp_tables import floats_in, node_count
@@ -213,9 +214,13 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     result = score(load_snapshot(args.out))
-    atomic_write(args.out / "Q12_SUMMARY.json", json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
-    report = markdown(result)
-    atomic_write(args.out / "Q12_SUMMARY.md", report)
+    result["generation_id"] = uuid4().hex
+    report = markdown(result).replace("\n", f"\n\nGeneration `{result['generation_id']}`.\n", 1)
+    with (args.out / "Q12_SUMMARY.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        atomic_write(args.out / "Q12_SUMMARY.json",
+                     json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
+        atomic_write(args.out / "Q12_SUMMARY.md", report)
     print(report, end="")
 
 

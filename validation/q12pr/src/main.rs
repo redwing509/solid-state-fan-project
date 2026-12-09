@@ -101,8 +101,9 @@ fn versions() -> Result<()> {
         .ok_or("OpenFOAM header missing version")?;
     let mut report = format!("# Q-12 validation versions\n\n- OpenFOAM v{foam}\n");
     for (name, path) in [("Gmsh", run::GMSH), ("GetDP", run::GETDP)] {
+        let hash = run::verify_tool(path)?;
         let version = output(Command::new(path).arg("--version"))?;
-        report += &format!("- {name} {version} (SHA-256 `{}`)\n", sha(path.as_ref())?);
+        report += &format!("- {name} {version} (SHA-256 `{hash}`)\n");
     }
     report += &format!(
         "- {}\n",

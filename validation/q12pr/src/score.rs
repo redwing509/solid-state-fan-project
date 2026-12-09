@@ -5,12 +5,27 @@ use crate::{
     run::{self, Sample, H, INPUTS, LEVELS, MU, MU_HI, MU_LO},
     Result,
 };
-use std::{fmt::Write, path::Path};
+use std::{fmt::Write, fs::File, path::Path, time::SystemTime};
 
 const LIMIT: f64 = 0.1;
 
 fn write_summary(name: &str, verdict: &str, entries: &[String], markdown: &str) -> Result<()> {
     let base = root().join(format!("validation/{name}_SUMMARY"));
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.with_extension("lock"))?;
+    lock.lock()?;
+    let generation = format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos(),
+        std::process::id()
+    );
+    let gate = gate(verdict);
     let (metadata, note) = if name == "UQ" {
         (format!("  \"seed\": \"{SEED:#x}\",\n  \"draw_count\": {DRAW_COUNT},\n  \"mobility_erratum\": \"{MOBILITY_ERRATUM}\",\n"),
          format!("\n{DRAW_COUNT} draws, seed `{SEED:#x}`. {MOBILITY_ERRATUM}\n"))
@@ -20,14 +35,37 @@ fn write_summary(name: &str, verdict: &str, entries: &[String], markdown: &str) 
     atomic_write(
         &base.with_extension("json"),
         &format!(
-            "{{\n  \"verdict\": \"{verdict}\",\n{metadata}  \"results\": [{}]\n}}\n",
+            "{{\n  \"generation_id\": \"{generation}\",\n  \"gate\": \"{gate}\",\n  \"verdict\": \"{verdict}\",\n{metadata}  \"results\": [{}]\n}}\n",
             entries.join(",\n")
         ),
     )?;
-    let report = format!("# {name} — {verdict}\n\n{markdown}{note}");
+    let report = format!(
+        "# {name} — {verdict}\n\nGate **{gate}**. Generation `{generation}`.\n\n{markdown}{note}"
+    );
     atomic_write(&base.with_extension("md"), &report)?;
     print!("{report}");
+    if gate != "PASS" {
+        return Err(format!("{name} gate {gate} ({verdict})").into());
+    }
     Ok(())
+}
+
+fn gate(verdict: &str) -> &'static str {
+    if verdict == "PASS" {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+fn validation_verdict(gaps: [&'static str; 2]) -> &'static str {
+    if gaps.contains(&"FAIL") {
+        "FAIL"
+    } else if gaps == ["PASS"; 2] {
+        "PASS"
+    } else {
+        "INCONCLUSIVE"
+    }
 }
 
 fn u_mu() -> f64 {
@@ -100,6 +138,15 @@ fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)
     let interval_json = interval.map_or("null".into(), |v| format!("{v:?}"));
     let negative_order = order.is_some_and(|p| p < 0.);
     let mut findings = Vec::new();
+    if !settled {
+        findings.push("Unsettled solve");
+    }
+    if !current_ok {
+        findings.push("Current outside target tolerance");
+    }
+    if change > 0.02 {
+        findings.push("Fine mesh change exceeds 2%");
+    }
     if gci.is_none() {
         findings.push("Undefined GCI");
     }
@@ -107,7 +154,7 @@ fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)
         findings.push("Negative apparent order");
     }
     let findings = findings.join(", ");
-    let entry=format!("{{\"d_cm\": {d}, \"verdict\": \"{verdict}\", \"D\": {measured}, \"V\": {voltage}, \"I_target\": {target}, \"S\": {s}, \"S_meshes\": {values:?}, \"richardson\": {}, \"fine_change\": {change}, \"p\": {}, \"negative_order_finding\": {negative_order}, \"gci_defined\": {}, \"u_num\": {}, \"u_mu\": {}, \"u_V\": {u_v}, \"u_R\": {u_r}, \"u_input\": {u_input}, \"u_D\": {u_d}, \"u_val\": {}, \"E\": {e}, \"delta_model\": {interval_json}, \"settled\": {settled}, \"current_met\": {current_ok}}}",
+    let entry=format!("{{\"d_cm\": {d}, \"verdict\": \"{verdict}\", \"D\": {measured}, \"V\": {voltage}, \"I_target\": {target}, \"S\": {s}, \"S_meshes\": {values:?}, \"richardson\": {}, \"fine_change\": {change}, \"p\": {}, \"reason\": \"{findings}\", \"negative_order_finding\": {negative_order}, \"gci_defined\": {}, \"u_num\": {}, \"u_mu\": {}, \"u_V\": {u_v}, \"u_R\": {u_r}, \"u_input\": {u_input}, \"u_D\": {u_d}, \"u_val\": {}, \"E\": {e}, \"delta_model\": {interval_json}, \"settled\": {settled}, \"current_met\": {current_ok}}}",
         nullable(richardson),nullable(order),gci.is_some(),nullable(gci),u_mu(),nullable(u_val));
     let row=format!("| {d} | {verdict} | {measured:.5} | {s:.5} | {e:.5} | {} | {interval_json} | {settled} | {current_ok} | {} | {findings} |\n",nullable(u_val),nullable(order));
     Ok((entry, row, verdict))
@@ -116,8 +163,8 @@ fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)
 pub fn vmb13() -> Result<()> {
     let mut rows=String::from("| Gap cm | Verdict | D N/A | S N/A | E | u_val | Model error interval | Settled | Current met | Order | Convergence findings |\n|---:|---|---:|---:|---:|---:|---|---|---|---:|---|\n");
     let mut entries = Vec::new();
-    let mut verdict = "PASS";
-    for d in [9, 15] {
+    let mut decisions = ["INCONCLUSIVE"; 2];
+    for (d, verdict) in [9, 15].into_iter().zip(&mut decisions) {
         let case = run::runs().join(format!("vmb13/d{d}"));
         let result = run::lock(&case, true).and_then(|_lock| validation_case(d, &case));
         let (entry, row, decision) = match result {
@@ -128,14 +175,12 @@ pub fn vmb13() -> Result<()> {
                   format!("| {d} | INCONCLUSIVE | | | | | | | | | Inputs missing, busy, or invalid |\n"),"INCONCLUSIVE")
             }
         };
-        if decision == "FAIL" || (decision == "INCONCLUSIVE" && verdict == "PASS") {
-            verdict = decision;
-        }
+        *verdict = decision;
         entries.push(entry);
         rows += &row;
     }
     rows+="\nVoltage sensitivity uses the central difference on the medium mesh at ±3% voltage and fixed calibrated charge. Radius sensitivity uses a rectangular distribution. Undefined GCI makes a case inconclusive. The gate treats inconclusive as fail.\n";
-    write_summary("VMB13", verdict, &entries, &rows)
+    write_summary("VMB13", validation_verdict(decisions), &entries, &rows)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -425,6 +470,25 @@ fn uq_case(dir: &Path) -> Result<(Vec<String>, String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_gaps_must_pass_the_gate() {
+        for left in ["PASS", "INCONCLUSIVE", "FAIL"] {
+            for right in ["PASS", "INCONCLUSIVE", "FAIL"] {
+                let expected = match (left, right) {
+                    ("PASS", "PASS") => "PASS",
+                    ("FAIL", _) | (_, "FAIL") => "FAIL",
+                    _ => "INCONCLUSIVE",
+                };
+                let verdict = validation_verdict([left, right]);
+                assert_eq!(verdict, expected);
+                assert_eq!(
+                    gate(verdict),
+                    if expected == "PASS" { "PASS" } else { "FAIL" }
+                );
+            }
+        }
+    }
+
     #[test]
     fn constant_k_and_inverse_force_to_current_pass_mobility_check() {
         let nominal = Sample {

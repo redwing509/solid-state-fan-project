@@ -54,6 +54,7 @@ fn command(
     params: &[(&str, f64)],
     log: &str,
 ) -> Result<()> {
+    verify_tool(binary)?;
     let file = File::create(dir.join(log))?;
     let arguments = arguments(args, params);
     let mut process = Command::new("nice");
@@ -166,7 +167,7 @@ fn mesh(dir: &Path, setup: &Solve) -> Result<usize> {
     command(
         dir,
         GMSH,
-        &mesh_args(geo(setup).to_str().ok_or("invalid deck path")?),
+        &mesh_args("case.geo"),
         &mesh_params(setup),
         "gmsh.log",
     )?;
@@ -272,15 +273,92 @@ impl Sample {
     }
 }
 
-// Legacy runs logged the exact commands but did not stage the geometry or
-// hash the binaries. Anchor those files to the reviewed campaign versions.
-const LEGACY_TOOLS: [&str; 2] = [
-    "9dccade5dd1374b28c18af9085d7ce63216cf7ac39d3cefbc0adbfabafba2c7f",
-    "a357510b6dc45786a96deddac4f93b7c147f95cf2a6809d6a01dd5c154c42fcd",
+// Frozen SHA-256 pins from validation/VERSIONS.md.
+const TOOLS: [(&str, &str); 2] = [
+    (
+        GMSH,
+        "9dccade5dd1374b28c18af9085d7ce63216cf7ac39d3cefbc0adbfabafba2c7f",
+    ),
+    (
+        GETDP,
+        "a357510b6dc45786a96deddac4f93b7c147f95cf2a6809d6a01dd5c154c42fcd",
+    ),
 ];
 
-fn fingerprints(dir: &Path, setup: &Solve) -> Result<String> {
-    let mut hashes = vec![sha(&geo(setup))?];
+pub fn verify_tool(binary: &str) -> Result<String> {
+    let (_, pin) = TOOLS
+        .iter()
+        .find(|(path, _)| *path == binary)
+        .ok_or("unpinned solver")?;
+    let actual = sha(binary.as_ref())?;
+    if actual != *pin {
+        return Err(format!("solver SHA-256 differs from frozen pin: {binary}").into());
+    }
+    Ok(actual)
+}
+
+const MANIFEST: &str = include_str!("../../ACCEPTED-ARTIFACTS.md");
+const OUTPUTS: &[&str] = &["F_vol.dat", "I_vol.dat", "monitor_I.dat", "monitor_Q.dat"];
+const STAGED: &[&str] = &["case.pro", "unipolar.pro", "force.pro"];
+const SOLVE_INPUTS: &[&str] = &[
+    "case.msh",
+    "v_init.pos",
+    "gmsh.log",
+    "laplace.log",
+    "getdp.log",
+];
+
+fn accepted_hash(key: &str) -> Option<&'static str> {
+    MANIFEST
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `"))
+        .find_map(|line| {
+            let (name, hash) = line.split_once("` | `")?;
+            let (hash, _) = hash.split_once("` |")?;
+            (name == key).then_some(hash)
+        })
+}
+
+fn verify_manifest(dir: &Path, names: &[&str], required: bool) -> Result<()> {
+    let path = dir.canonicalize()?;
+    let repo = root();
+    let relative = path.strip_prefix(&repo)?;
+    for name in names {
+        let key = relative.join(name);
+        let expected = accepted_hash(key.to_str().ok_or("invalid artifact path")?);
+        let file = dir.join(name);
+        match expected {
+            Some(expected) if sha(&file)? != expected => {
+                return Err(format!("accepted artifact hash mismatch: {}", key.display()).into());
+            }
+            None if required => {
+                return Err(format!(
+                    "artifact is absent from acceptance manifest: {}",
+                    key.display()
+                )
+                .into());
+            }
+            None if !file.is_file() => {
+                return Err(format!("missing legacy artifact: {}", key.display()).into());
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn fingerprints(dir: &Path, setup: &Solve, staged_geo: bool) -> Result<String> {
+    let source = geo(setup);
+    let geometry = if staged_geo {
+        dir.join("case.geo")
+    } else {
+        source.clone()
+    };
+    let geometry_hash = sha(&geometry)?;
+    if staged_geo && geometry_hash != sha(&source)? {
+        return Err("staged geometry differs from expected deck".into());
+    }
+    let mut hashes = vec![geometry_hash];
     for (name, expected) in decks(setup.validation)? {
         let path = dir.join(name);
         if fs::read_to_string(&path)? != expected {
@@ -288,9 +366,32 @@ fn fingerprints(dir: &Path, setup: &Solve) -> Result<String> {
         }
         hashes.push(sha(&path)?);
     }
-    hashes.push(sha(GMSH.as_ref())?);
-    hashes.push(sha(GETDP.as_ref())?);
+    for (binary, _) in TOOLS {
+        hashes.push(verify_tool(binary)?);
+    }
     Ok(hashes.join(":"))
+}
+
+fn artifact_fingerprint(dir: &Path) -> Result<String> {
+    Ok(SOLVE_INPUTS
+        .iter()
+        .chain(OUTPUTS)
+        .map(|name| sha(&dir.join(name)))
+        .collect::<Result<Vec<_>>>()?
+        .join(":"))
+}
+
+fn marker_string<'a>(marker: &'a str, key: &str) -> Result<Option<&'a str>> {
+    marker
+        .split_once(&format!("\"{key}\""))
+        .map(|(_, tail)| {
+            tail.split_once(':')
+                .and_then(|(_, value)| value.trim_start().strip_prefix('"'))
+                .and_then(|value| value.split_once('"'))
+                .map(|(value, _)| value)
+                .ok_or_else(|| format!("invalid marker field {key}").into())
+        })
+        .transpose()
 }
 
 fn check_log(
@@ -304,13 +405,13 @@ fn check_log(
     let log = dir.join(log);
     let content = fs::read_to_string(&log)?;
     let expected = format!(
-        "Running '{binary} {}' [{tool},",
+        "Info    : Running '{binary} {}' [{tool},",
         arguments(args, params).join(" ")
     );
     if !content
         .lines()
         .next()
-        .is_some_and(|line| line.contains(&expected))
+        .is_some_and(|line| line.starts_with(&expected))
         || !content
             .lines()
             .last()
@@ -346,47 +447,47 @@ pub fn read(dir: &Path, setup: &Solve) -> Result<Sample> {
         } else {
             return Err("unexpected step count".into());
         };
-        let hashes = fingerprints(dir, setup)?;
-        if let Some((_, tail)) = marker.split_once("\"fingerprints\"") {
-            let value = tail
-                .split_once(':')
-                .ok_or("missing fingerprints")?
-                .1
-                .trim_start();
-            if value
-                .strip_prefix('"')
-                .and_then(|value| value.split_once('"'))
-                .map(|(hash, _)| hash)
-                != Some(&hashes)
-            {
-                return Err("deck or tool fingerprint mismatch".into());
+        let recorded_deck = marker_string(&marker, "fingerprints")?;
+        let artifacts = marker_string(&marker, "artifact_fingerprints")?;
+        let hashes = fingerprints(dir, setup, artifacts.is_some())?;
+        if recorded_deck.is_some_and(|value| value != hashes) {
+            return Err("deck or tool fingerprint mismatch".into());
+        }
+        if let Some(artifacts) = artifacts {
+            if recorded_deck.is_none() || artifact_fingerprint(dir)? != artifacts {
+                return Err("solve artifact fingerprint mismatch".into());
             }
         } else {
-            let legacy_geo = if setup.validation {
-                "95e52c7c4eeb5e376856014c1fb727e7af781c48efb88333a659255b827e6e2d"
-            } else {
-                "57dddb0f4e952b927dd6fb088a46c3cc313a5e4e11a04396abd7d568b2f56525"
-            };
-            if !hashes.starts_with(legacy_geo) || !hashes.ends_with(&LEGACY_TOOLS.join(":")) {
-                return Err("legacy geometry or tool fingerprint mismatch".into());
+            let campaign = if setup.validation { "vmb13" } else { "uq" };
+            if accepted_hash(campaign) != Some(hashes.as_str()) {
+                return Err("legacy campaign deck fingerprint mismatch".into());
             }
-            let geometry = geo(setup);
-            check_log(
-                dir,
-                "gmsh.log",
-                GMSH,
-                &mesh_args(geometry.to_str().ok_or("invalid deck path")?),
-                &mesh_params(setup),
-                "Gmsh 4.15.2",
-            )?;
-            let mut params = solver_params(setup);
-            check_log(dir, "laplace.log", GETDP, LAPLACE, &params, "GetDP 3.5.0")?;
-            params.extend([("use_v_init", 1.), ("n_steps", recorded)]);
-            check_log(dir, "getdp.log", GETDP, UNIPOLAR, &params, "GetDP 3.5.0")?;
+            check_legacy_logs(dir, setup, steps)?;
+            // Markerless results require a complete audit. Round-one markers
+            // carry the historical deck/tool hashes and may finish after the audit.
+            for names in [STAGED, SOLVE_INPUTS, OUTPUTS, &["run_complete"]] {
+                verify_manifest(dir, names, recorded_deck.is_none())?;
+            }
         }
         read_sample(dir, steps)
     })();
     checked.map_err(|e| format!("{}: {e}", dir.display()).into())
+}
+
+fn check_legacy_logs(dir: &Path, setup: &Solve, steps: usize) -> Result<()> {
+    let geometry = geo(setup);
+    check_log(
+        dir,
+        "gmsh.log",
+        GMSH,
+        &mesh_args(geometry.to_str().ok_or("invalid deck path")?),
+        &mesh_params(setup),
+        "Gmsh 4.15.2",
+    )?;
+    let mut params = solver_params(setup);
+    check_log(dir, "laplace.log", GETDP, LAPLACE, &params, "GetDP 3.5.0")?;
+    params.extend([("use_v_init", 1.), ("n_steps", steps as f64)]);
+    check_log(dir, "getdp.log", GETDP, UNIPOLAR, &params, "GetDP 3.5.0")
 }
 
 fn require_number(text: &str, key: &str, expected: f64) -> Result<()> {
@@ -416,6 +517,7 @@ fn complete(
     nodes: usize,
     wall: f64,
     hashes: &str,
+    artifacts: &str,
 ) -> Result<()> {
     let Solve {
         rho,
@@ -427,7 +529,7 @@ fn complete(
         ..
     } = setup;
     atomic_write(&dir.join("run_complete"), &format!(
-        "{{\"steps\": {steps}, \"nodes\": {nodes}, \"wall_s\": {wall}, \"rho_w\": {rho}, \"d\": {gap}, \"R\": {radius}, \"V\": {voltage}, \"mu\": {mu}, \"factor\": {factor}, \"fingerprints\": \"{hashes}\"}}\n"
+        "{{\"steps\": {steps}, \"nodes\": {nodes}, \"wall_s\": {wall}, \"rho_w\": {rho}, \"d\": {gap}, \"R\": {radius}, \"V\": {voltage}, \"mu\": {mu}, \"factor\": {factor}, \"fingerprints\": \"{hashes}\", \"artifact_fingerprints\": \"{artifacts}\"}}\n"
     ))
 }
 
@@ -444,10 +546,11 @@ fn clear(dir: &Path, names: &[&str]) -> Result<()> {
 
 fn solve(dir: &Path, setup: &Solve) -> Result<Sample> {
     fs::create_dir_all(dir)?;
-    clear(dir, &["run_complete", "v_init.pos", "case.res"])?;
+    clear(dir, &["run_complete", "case.msh", "v_init.pos", "case.res"])?;
     let start = Instant::now();
     stage(dir, setup.validation)?;
-    let hashes = fingerprints(dir, setup)?;
+    fs::copy(geo(setup), dir.join("case.geo"))?;
+    let hashes = fingerprints(dir, setup, true)?;
     let nodes = mesh(dir, setup)?;
     let mut params = solver_params(setup);
     command(dir, GETDP, LAPLACE, &params, "laplace.log")?;
@@ -477,10 +580,18 @@ fn solve(dir: &Path, setup: &Solve) -> Result<Sample> {
             continue;
         }
         let wall = start.elapsed().as_secs_f64();
-        if fingerprints(dir, setup)? != hashes {
+        if fingerprints(dir, setup, true)? != hashes {
             return Err("deck or tools changed during solve".into());
         }
-        complete(dir, setup, steps, nodes, wall, &hashes)?;
+        complete(
+            dir,
+            setup,
+            steps,
+            nodes,
+            wall,
+            &hashes,
+            &artifact_fingerprint(dir)?,
+        )?;
         println!("{}: {nodes} nodes, {steps} steps, {wall:.1}s, F=({:.8e},{:.8e}), I={:.8e}, settle I/Q={:.3e}/{:.3e}",
                  dir.display(),sample.fx,sample.fy,sample.current,sample.settle_i,sample.settle_q);
         return Ok(sample);
@@ -699,6 +810,9 @@ pub fn uq() -> Result<()> {
 }
 
 pub fn q12_snapshot() -> Result<[Sample; 3]> {
+    for (binary, _) in TOOLS {
+        verify_tool(binary)?;
+    }
     let base = q12().join("results/run-r1");
     let _snapshot = File::open(base.join(".snapshot.lock"))?;
     _snapshot.try_lock_shared()?;
@@ -711,6 +825,9 @@ pub fn q12_snapshot() -> Result<[Sample; 3]> {
     }
     let mut samples = Vec::new();
     for dir in paths {
+        for names in [STAGED, SOLVE_INPUTS, OUTPUTS, &["run_complete"]] {
+            verify_manifest(&dir, names, true)?;
+        }
         let runtime: f64 = fs::read_to_string(dir.join("run_complete"))?
             .trim()
             .parse()?;
@@ -758,15 +875,14 @@ pub fn estimate() -> Result<()> {
         for (index, (level, factor)) in LEVELS.into_iter().enumerate() {
             let dir = base.join(format!("d{d}_{level}"));
             fs::create_dir_all(&dir)?;
-            let nodes = mesh(
-                &dir,
-                &Solve {
-                    validation: true,
-                    gap: d,
-                    factor,
-                    ..Solve::default()
-                },
-            )?;
+            let setup = Solve {
+                validation: true,
+                gap: d,
+                factor,
+                ..Solve::default()
+            };
+            fs::copy(geo(&setup), dir.join("case.geo"))?;
+            let nodes = mesh(&dir, &setup)?;
             let estimate = q12_seconds[index] * (nodes as f64 / q12_nodes[index]).powf(1.3);
             println!(
                 "d={d} {level}: {nodes} nodes, ~{estimate:.0}s per 600-step solve (Q-12 scaling)"
@@ -781,6 +897,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_log_checks_the_recorded_solver_setup() -> Result<()> {
+        crate::with_test_dir(|dir| {
+            let mut setup = validation_setup(9, 23238.);
+            let geometry = geo(&setup);
+            let mesh = mesh_args(geometry.to_str().unwrap());
+            let mut solver = solver_params(&setup);
+            for (name, tool, version, args, params) in [
+                (
+                    "gmsh.log",
+                    GMSH,
+                    "Gmsh 4.15.2",
+                    mesh.as_slice(),
+                    mesh_params(&setup),
+                ),
+                ("laplace.log", GETDP, "GetDP 3.5.0", LAPLACE, solver.clone()),
+                ("getdp.log", GETDP, "GetDP 3.5.0", UNIPOLAR, {
+                    solver.extend([("use_v_init", 1.), ("n_steps", 600.)]);
+                    solver
+                }),
+            ] {
+                fs::write(
+                    dir.join(name),
+                    format!(
+                        "Info    : Running '{tool} {}' [{version}, 1 node]\nInfo    : Stopped\n",
+                        arguments(args, &params).join(" ")
+                    ),
+                )?;
+            }
+            check_legacy_logs(dir, &setup, 600)?;
+            setup.rho *= 1.01;
+            assert!(check_legacy_logs(dir, &setup, 600).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn unsettled_secant_trial_cannot_set_charge_or_validate_cached_calibration() -> Result<()> {
         crate::with_test_dir(|case| {
             let mut setup = validation_setup(9, 23238.);
@@ -791,7 +943,19 @@ mod tests {
             fs::write(trial.join("I_vol.dat"), "0 1\n")?;
             fs::write(trial.join("monitor_Q.dat"), "0 1\n".repeat(1200))?;
             fs::write(trial.join("monitor_I.dat"), "0 1\n0 2\n".repeat(600))?;
-            complete(&trial, &setup, 1200, 3, 0., &fingerprints(&trial, &setup)?)?;
+            fs::copy(geo(&setup), trial.join("case.geo"))?;
+            for name in SOLVE_INPUTS {
+                fs::write(trial.join(name), "synthetic solve input")?;
+            }
+            complete(
+                &trial,
+                &setup,
+                1200,
+                3,
+                0.,
+                &fingerprints(&trial, &setup, true)?,
+                &artifact_fingerprint(&trial)?,
+            )?;
             // Old runners could accept the first trial solely on its current.
             fs::write(case.join("rho_w.json"), format!(
                 "{{\"rho_w\": {}, \"target_met\": 1, \"I_target\": 1, \"I_achieved\": 1, \"evaluations\": 1}}",
@@ -805,6 +969,13 @@ mod tests {
             setup.voltage += 1.;
             assert!(calibrate(case, &mut setup, 1., false).is_err());
             assert!(read(&trial, &setup).is_err());
+            setup.voltage -= 1.;
+            fs::write(trial.join("F_vol.dat"), "0 0 2 0\n")?;
+            assert!(read(&trial, &setup)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("solve artifact fingerprint mismatch"));
             Ok(())
         })
     }
