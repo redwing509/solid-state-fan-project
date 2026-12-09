@@ -215,6 +215,7 @@ $EndElements
 def test_negative_order():
     grid = refinement(1.01171875, 1.0078125, 1)
     assert grid["p"] == -1
+    assert grid["negative_order_finding"]
     assert grid["gci_fine"] == pytest.approx(0.01953125)
     assert grid["fine_change"] == pytest.approx(0.0078125)
     assert grid["richardson"] is None

@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import math
+import tempfile
 from pathlib import Path
 import sys
 import time
@@ -48,6 +49,7 @@ def refinement(coarse, medium, fine):
     change = relative(second, fine)
     return dict(p=p, richardson=richardson, gci_fine=gci,
                 oscillatory=oscillatory, spread=spread, fine_change=change,
+                negative_order_finding=p is not None and p < 0,
                 passed=(change <= 0.02 and (p is None or (gci is not None and gci <= 0.05))
                         and (not oscillatory or spread <= 0.03)))
 
@@ -183,7 +185,25 @@ def markdown(result):
             for name, passed in checks.items():
                 status = {True: "yes", False: "no", None: "pending"}[passed]
                 lines.append(f"| {name.replace('_', ' ')} | {status} |")
+    if grid := result.get("refinement"):
+        order = grid["p"]
+        gci = grid["gci_fine"]
+        lines.extend(("", f"Apparent order {order if order is not None else 'undefined'}. "
+                      f"Fine GCI {f'{gci:.3%}' if gci is not None else 'undefined'}."))
+        if grid["negative_order_finding"]:
+            lines.append("Convergence finding. The apparent order is negative.")
     return "\n".join(lines) + "\n"
+
+
+def atomic_write(path, body):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(body)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -193,9 +213,9 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     result = score(load_snapshot(args.out))
-    (args.out / "Q12_SUMMARY.json").write_text(json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
+    atomic_write(args.out / "Q12_SUMMARY.json", json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
     report = markdown(result)
-    (args.out / "Q12_SUMMARY.md").write_text(report)
+    atomic_write(args.out / "Q12_SUMMARY.md", report)
     print(report, end="")
 
 

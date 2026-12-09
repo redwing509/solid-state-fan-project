@@ -1,4 +1,4 @@
-use crate::{number, root, Result};
+use crate::{atomic_write, number, root, sha, Result};
 use std::{
     fs::{self, File},
     io::ErrorKind,
@@ -28,18 +28,22 @@ pub fn runs() -> PathBuf {
 }
 
 pub fn lock(dir: &Path, shared: bool) -> Result<File> {
-    fs::create_dir_all(dir)?;
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".case.lock"))?;
-    if shared {
+    let path = dir.join(".case.lock");
+    let file = if shared {
+        let file = File::open(path)?;
         file.try_lock_shared()?;
+        file
     } else {
+        fs::create_dir_all(dir)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         file.try_lock()?;
-    }
+        file
+    };
     Ok(file)
 }
 
@@ -51,10 +55,11 @@ fn command(
     log: &str,
 ) -> Result<()> {
     let file = File::create(dir.join(log))?;
+    let arguments = arguments(args, params);
     let mut process = Command::new("nice");
     process
         .args(["-n", "10", binary])
-        .args(args)
+        .args(arguments)
         .current_dir(dir)
         .envs([
             ("OMP_NUM_THREADS", "3"),
@@ -63,13 +68,18 @@ fn command(
         ])
         .stdout(file.try_clone()?)
         .stderr(file);
-    for (key, value) in params {
-        process.args(["-setnumber", key, &value.to_string()]);
-    }
     if !process.status()?.success() {
         return Err(format!("solver failed, see {}", dir.join(log).display()).into());
     }
     Ok(())
+}
+
+fn arguments(args: &[&str], params: &[(&str, f64)]) -> Vec<String> {
+    let mut arguments: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+    for (key, value) in params {
+        arguments.extend(["-setnumber".into(), (*key).into(), value.to_string()]);
+    }
+    arguments
 }
 
 pub struct Solve {
@@ -102,36 +112,62 @@ fn q12() -> PathBuf {
     root().join("engines/getdp-e01/q12")
 }
 
-fn mesh(dir: &Path, setup: &Solve) -> Result<usize> {
-    let (geo, params) = if setup.validation {
-        (
-            root().join("validation/vmb13/wirecyl.geo"),
-            vec![
-                ("lc_factor", setup.factor),
-                ("d", setup.gap),
-                ("R_out", setup.radius),
-            ],
-        )
+fn geo(setup: &Solve) -> PathBuf {
+    if setup.validation {
+        root().join("validation/vmb13/wirecyl.geo")
     } else {
-        (
-            q12().join("freefan.geo"),
-            vec![("lc_factor", setup.factor), ("H", setup.gap)],
-        )
-    };
+        q12().join("freefan.geo")
+    }
+}
+
+fn mesh_params(setup: &Solve) -> Vec<(&'static str, f64)> {
+    let mut params = vec![("lc_factor", setup.factor)];
+    if setup.validation {
+        params.extend([("d", setup.gap), ("R_out", setup.radius)]);
+    } else {
+        params.push(("H", setup.gap));
+    }
+    params
+}
+
+fn mesh_args(geo: &str) -> [&str; 8] {
+    ["-nt", "1", "-2", "-format", "msh2", geo, "-o", "case.msh"]
+}
+
+const LAPLACE: &[&str] = &[
+    "case.pro",
+    "-msh",
+    "case.msh",
+    "-solve",
+    "Laplace",
+    "-pos",
+    "LaplaceMap",
+];
+const UNIPOLAR: &[&str] = &[
+    "case.pro", "-msh", "case.msh", "-solve", "Unipolar", "-pos", "Map", "Force",
+];
+
+fn solver_params(setup: &Solve) -> Vec<(&'static str, f64)> {
+    let gap_key = if setup.validation { "d" } else { "H" };
+    let mut params = vec![
+        ("lc_factor", setup.factor),
+        (gap_key, setup.gap),
+        ("V0", setup.voltage),
+        ("rho_a", setup.rho),
+        ("mu_ion", setup.mu),
+    ];
+    if setup.validation {
+        params.push(("R_out", setup.radius));
+    }
+    params
+}
+
+fn mesh(dir: &Path, setup: &Solve) -> Result<usize> {
     command(
         dir,
         GMSH,
-        &[
-            "-nt",
-            "1",
-            "-2",
-            "-format",
-            "msh2",
-            geo.to_str().ok_or("invalid deck path")?,
-            "-o",
-            "case.msh",
-        ],
-        &params,
+        &mesh_args(geo(setup).to_str().ok_or("invalid deck path")?),
+        &mesh_params(setup),
         "gmsh.log",
     )?;
     let mesh = fs::read_to_string(dir.join("case.msh"))?;
@@ -145,7 +181,7 @@ fn mesh(dir: &Path, setup: &Solve) -> Result<usize> {
         .parse()?)
 }
 
-fn stage(dir: &Path, validation: bool) -> Result<()> {
+fn decks(validation: bool) -> Result<[(&'static str, String); 3]> {
     let source = if validation {
         root().join("validation/vmb13/wirecyl.pro")
     } else {
@@ -156,9 +192,20 @@ fn stage(dir: &Path, validation: bool) -> Result<()> {
         .replace("../../engines/getdp-e01/q12/force.pro", "force.pro")
         .replace("../../engines/getdp-e01/unipolar.pro", "unipolar.pro")
         .replace("../unipolar.pro", "unipolar.pro");
-    fs::write(dir.join("case.pro"), input)?;
-    fs::copy(q12().join("../unipolar.pro"), dir.join("unipolar.pro"))?;
-    fs::copy(q12().join("force.pro"), dir.join("force.pro"))?;
+    Ok([
+        ("case.pro", input),
+        (
+            "unipolar.pro",
+            fs::read_to_string(q12().join("../unipolar.pro"))?,
+        ),
+        ("force.pro", fs::read_to_string(q12().join("force.pro"))?),
+    ])
+}
+
+fn stage(dir: &Path, validation: bool) -> Result<()> {
+    for (name, input) in decks(validation)? {
+        fs::write(dir.join(name), input)?;
+    }
     Ok(())
 }
 
@@ -225,10 +272,129 @@ impl Sample {
     }
 }
 
-pub fn read(dir: &Path) -> Result<Sample> {
+// Legacy runs logged the exact commands but did not stage the geometry or
+// hash the binaries. Anchor those files to the reviewed campaign versions.
+const LEGACY_TOOLS: [&str; 2] = [
+    "9dccade5dd1374b28c18af9085d7ce63216cf7ac39d3cefbc0adbfabafba2c7f",
+    "a357510b6dc45786a96deddac4f93b7c147f95cf2a6809d6a01dd5c154c42fcd",
+];
+
+fn fingerprints(dir: &Path, setup: &Solve) -> Result<String> {
+    let mut hashes = vec![sha(&geo(setup))?];
+    for (name, expected) in decks(setup.validation)? {
+        let path = dir.join(name);
+        if fs::read_to_string(&path)? != expected {
+            return Err(format!("staged deck differs: {}", path.display()).into());
+        }
+        hashes.push(sha(&path)?);
+    }
+    hashes.push(sha(GMSH.as_ref())?);
+    hashes.push(sha(GETDP.as_ref())?);
+    Ok(hashes.join(":"))
+}
+
+fn check_log(
+    dir: &Path,
+    log: &str,
+    binary: &str,
+    args: &[&str],
+    params: &[(&str, f64)],
+    tool: &str,
+) -> Result<()> {
+    let log = dir.join(log);
+    let content = fs::read_to_string(&log)?;
+    let expected = format!(
+        "Running '{binary} {}' [{tool},",
+        arguments(args, params).join(" ")
+    );
+    if !content
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(&expected))
+        || !content
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("Info    : Stopped"))
+    {
+        return Err(format!(
+            "unexpected solver command or incomplete log: {}",
+            log.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn read(dir: &Path, setup: &Solve) -> Result<Sample> {
     let marker = fs::read_to_string(dir.join("run_complete"))?;
-    let steps = number(&marker, "steps")? as usize;
-    read_sample(dir, steps)
+    let checked = (|| -> Result<Sample> {
+        for (key, expected) in [
+            ("rho_w", setup.rho),
+            ("d", setup.gap),
+            ("R", setup.radius),
+            ("V", setup.voltage),
+            ("mu", setup.mu),
+            ("factor", setup.factor),
+        ] {
+            require_number(&marker, key, expected)?;
+        }
+        let recorded = number(&marker, "steps")?;
+        let steps = if recorded == setup.steps as f64 {
+            setup.steps
+        } else if setup.steps == 600 && recorded == 1200. {
+            1200
+        } else {
+            return Err("unexpected step count".into());
+        };
+        let hashes = fingerprints(dir, setup)?;
+        if let Some((_, tail)) = marker.split_once("\"fingerprints\"") {
+            let value = tail
+                .split_once(':')
+                .ok_or("missing fingerprints")?
+                .1
+                .trim_start();
+            if value
+                .strip_prefix('"')
+                .and_then(|value| value.split_once('"'))
+                .map(|(hash, _)| hash)
+                != Some(&hashes)
+            {
+                return Err("deck or tool fingerprint mismatch".into());
+            }
+        } else {
+            let legacy_geo = if setup.validation {
+                "95e52c7c4eeb5e376856014c1fb727e7af781c48efb88333a659255b827e6e2d"
+            } else {
+                "57dddb0f4e952b927dd6fb088a46c3cc313a5e4e11a04396abd7d568b2f56525"
+            };
+            if !hashes.starts_with(legacy_geo) || !hashes.ends_with(&LEGACY_TOOLS.join(":")) {
+                return Err("legacy geometry or tool fingerprint mismatch".into());
+            }
+            let geometry = geo(setup);
+            check_log(
+                dir,
+                "gmsh.log",
+                GMSH,
+                &mesh_args(geometry.to_str().ok_or("invalid deck path")?),
+                &mesh_params(setup),
+                "Gmsh 4.15.2",
+            )?;
+            let mut params = solver_params(setup);
+            check_log(dir, "laplace.log", GETDP, LAPLACE, &params, "GetDP 3.5.0")?;
+            params.extend([("use_v_init", 1.), ("n_steps", recorded)]);
+            check_log(dir, "getdp.log", GETDP, UNIPOLAR, &params, "GetDP 3.5.0")?;
+        }
+        read_sample(dir, steps)
+    })();
+    checked.map_err(|e| format!("{}: {e}", dir.display()).into())
+}
+
+fn require_number(text: &str, key: &str, expected: f64) -> Result<()> {
+    let actual = number(text, key)?;
+    if actual != expected {
+        return Err(format!("{key}: expected {expected}, found {actual}").into());
+    }
+    Ok(())
 }
 
 fn read_sample(dir: &Path, steps: usize) -> Result<Sample> {
@@ -243,20 +409,26 @@ fn read_sample(dir: &Path, steps: usize) -> Result<Sample> {
     })
 }
 
-fn complete(dir: &Path, setup: &Solve, steps: usize, nodes: usize, wall: f64) -> Result<()> {
-    let path = dir.join("run_complete");
-    let tmp = path.with_extension("tmp");
-    let (rho, gap, radius, voltage, mu, factor) = (
-        setup.rho,
-        setup.gap,
-        setup.radius,
-        setup.voltage,
-        setup.mu,
-        setup.factor,
-    );
-    fs::write(&tmp,format!("{{\"steps\": {steps}, \"nodes\": {nodes}, \"wall_s\": {wall}, \"rho_w\": {rho}, \"d\": {gap}, \"R\": {radius}, \"V\": {voltage}, \"mu\": {mu}, \"factor\": {factor}}}\n"))?;
-    fs::rename(tmp, path)?;
-    Ok(())
+fn complete(
+    dir: &Path,
+    setup: &Solve,
+    steps: usize,
+    nodes: usize,
+    wall: f64,
+    hashes: &str,
+) -> Result<()> {
+    let Solve {
+        rho,
+        gap,
+        radius,
+        voltage,
+        mu,
+        factor,
+        ..
+    } = setup;
+    atomic_write(&dir.join("run_complete"), &format!(
+        "{{\"steps\": {steps}, \"nodes\": {nodes}, \"wall_s\": {wall}, \"rho_w\": {rho}, \"d\": {gap}, \"R\": {radius}, \"V\": {voltage}, \"mu\": {mu}, \"factor\": {factor}, \"fingerprints\": \"{hashes}\"}}\n"
+    ))
 }
 
 fn clear(dir: &Path, names: &[&str]) -> Result<()> {
@@ -275,33 +447,10 @@ fn solve(dir: &Path, setup: &Solve) -> Result<Sample> {
     clear(dir, &["run_complete", "v_init.pos", "case.res"])?;
     let start = Instant::now();
     stage(dir, setup.validation)?;
+    let hashes = fingerprints(dir, setup)?;
     let nodes = mesh(dir, setup)?;
-    let gap_key = if setup.validation { "d" } else { "H" };
-    let mut params = vec![
-        ("lc_factor", setup.factor),
-        (gap_key, setup.gap),
-        ("V0", setup.voltage),
-        ("rho_a", setup.rho),
-        ("mu_ion", setup.mu),
-    ];
-    if setup.validation {
-        params.push(("R_out", setup.radius));
-    }
-    command(
-        dir,
-        GETDP,
-        &[
-            "case.pro",
-            "-msh",
-            "case.msh",
-            "-solve",
-            "Laplace",
-            "-pos",
-            "LaplaceMap",
-        ],
-        &params,
-        "laplace.log",
-    )?;
+    let mut params = solver_params(setup);
+    command(dir, GETDP, LAPLACE, &params, "laplace.log")?;
     if fs::metadata(dir.join("v_init.pos"))?.len() == 0 {
         return Err("empty Laplace field".into());
     }
@@ -319,15 +468,7 @@ fn solve(dir: &Path, setup: &Solve) -> Result<Sample> {
             ],
         )?;
         params.push(("n_steps", steps as f64));
-        command(
-            dir,
-            GETDP,
-            &[
-                "case.pro", "-msh", "case.msh", "-solve", "Unipolar", "-pos", "Map", "Force",
-            ],
-            &params,
-            "getdp.log",
-        )?;
+        command(dir, GETDP, UNIPOLAR, &params, "getdp.log")?;
         params.pop();
         let sample = read_sample(dir, steps)?;
         if setup.steps == 600 && steps == 600 && !sample.settled() {
@@ -336,7 +477,10 @@ fn solve(dir: &Path, setup: &Solve) -> Result<Sample> {
             continue;
         }
         let wall = start.elapsed().as_secs_f64();
-        complete(dir, setup, steps, nodes, wall)?;
+        if fingerprints(dir, setup)? != hashes {
+            return Err("deck or tools changed during solve".into());
+        }
+        complete(dir, setup, steps, nodes, wall, &hashes)?;
         println!("{}: {nodes} nodes, {steps} steps, {wall:.1}s, F=({:.8e},{:.8e}), I={:.8e}, settle I/Q={:.3e}/{:.3e}",
                  dir.display(),sample.fx,sample.fy,sample.current,sample.settle_i,sample.settle_q);
         return Ok(sample);
@@ -356,29 +500,88 @@ pub fn measured(d: u32) -> Result<(f64, f64, f64)> {
     ))
 }
 
-fn tune(case: &Path, setup: &mut Solve, target: f64) -> Result<bool> {
-    let calibration = case.join("rho_w.json");
-    if calibration.exists() {
-        let text = fs::read_to_string(calibration)?;
-        setup.rho = number(&text, "rho_w")?;
-        return Ok(number(&text, "target_met")? == 1.);
+fn resume(dir: &Path, setup: &Solve) -> Result<Sample> {
+    if dir.join("run_complete").try_exists()? {
+        read(dir, setup)
+    } else {
+        solve(dir, setup)
     }
+}
+
+pub fn validation_setup(d: u32, voltage: f64) -> Solve {
+    Solve {
+        validation: true,
+        gap: d as f64 / 100.,
+        voltage,
+        ..Solve::default()
+    }
+}
+
+fn trial_residual(sample: Sample, target: f64) -> Option<f64> {
+    sample.settled().then(|| sample.current - target)
+}
+
+pub fn calibrate(
+    case: &Path,
+    setup: &mut Solve,
+    target: f64,
+    execute: bool,
+) -> Result<Option<usize>> {
+    let calibration = case.join("rho_w.json");
+    let cached = match fs::read_to_string(&calibration) {
+        Ok(text) => {
+            require_number(&text, "I_target", target)?;
+            if text.contains("\"V\"") {
+                require_number(&text, "V", setup.voltage)?;
+            }
+            Some(text)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let mut previous: Option<(f64, f64)> = None;
     for trial in 1..=4 {
         let dir = case.join(format!("secant/{trial}"));
-        let sample = if dir.join("run_complete").exists() {
-            read(&dir)?
+        // Replay the complete chain from the prescribed initial charge.
+        let sample = if execute && cached.is_none() {
+            resume(&dir, setup)?
         } else {
-            solve(&dir, setup)?
+            read(&dir, setup)?
         };
-        let residual = sample.current - target;
-        let met = (residual / target).abs() <= 0.10;
-        if met || trial == 4 {
-            let tmp = calibration.with_extension("tmp");
-            fs::write(&tmp,format!("{{\"rho_w\": {}, \"target_met\": {}, \"I_target\": {target}, \"I_achieved\": {}, \"evaluations\": {trial}}}\n",setup.rho,u8::from(met),sample.current))?;
-            fs::rename(tmp, &calibration)?;
-            return Ok(met);
+        let residual = trial_residual(sample, target);
+        let met = residual.is_some_and(|r| (r / target).abs() <= 0.10);
+        if met || residual.is_none() || trial == 4 {
+            let reason = if met {
+                "accepted"
+            } else if residual.is_none() {
+                "unsettled trial"
+            } else {
+                "current outside tolerance"
+            };
+            if let Some(text) = &cached {
+                // An old calibration may have consumed this unsettled trial.
+                // Record the earliest disqualifying trial instead.
+                if residual.is_some() || text.contains("\"V\"") {
+                    for (key, expected) in [
+                        ("rho_w", setup.rho),
+                        ("target_met", u8::from(met) as f64),
+                        ("I_achieved", sample.current),
+                        ("evaluations", trial as f64),
+                    ] {
+                        require_number(text, key, expected)?;
+                    }
+                }
+            }
+            if execute {
+                let status = if met { "ACCEPTED" } else { "INCONCLUSIVE" };
+                atomic_write(&calibration, &format!(
+                    "{{\"rho_w\": {}, \"V\": {}, \"target_met\": {}, \"I_target\": {target}, \"I_achieved\": {}, \"evaluations\": {trial}, \"status\": \"{status}\", \"reason\": \"{reason}\"}}\n",
+                    setup.rho, setup.voltage, u8::from(met), sample.current
+                ))?;
+            }
+            return Ok(met.then_some(trial));
         }
+        let residual = residual.unwrap();
         let next = match previous {
             None => setup.rho * (target / sample.current).clamp(0.2, 5.),
             Some((old_rho, old_residual)) => {
@@ -422,17 +625,12 @@ pub fn vmb13(args: &[String]) -> Result<()> {
     let (d_measured, _, voltage) = measured(d)?;
     let case = runs().join(format!("vmb13/d{d}"));
     let _lock = lock(&case, false)?;
-    let mut setup = Solve {
-        validation: true,
-        gap: d as f64 / 100.,
-        voltage,
-        ..Solve::default()
-    };
+    let mut setup = validation_setup(d, voltage);
     let target = 0.010 / d_measured / 0.40;
-    if !tune(&case, &mut setup, target)? {
-        eprintln!("d={d}: emitter current missed tolerance after four evaluations");
+    let Some(trial) = calibrate(&case, &mut setup, target, true)? else {
+        eprintln!("d={d}: calibration inconclusive, see rho_w.json");
         return Ok(());
-    }
+    };
     setup.radius = radius;
     let base = if radius == 1. {
         case.clone()
@@ -444,22 +642,21 @@ pub fn vmb13(args: &[String]) -> Result<()> {
             continue;
         }
         let dir = base.join(name);
-        if dir.join("run_complete").exists() {
-            continue;
-        }
         setup.factor = factor;
         // Reuse the accepted coarse solve at the same geometry.
         if name == "f1" && radius == 1. {
-            let config = fs::read_to_string(case.join("rho_w.json"))?;
-            let trial = number(&config, "evaluations")? as usize;
-            let source = case.join(format!("secant/{trial}"));
-            if !dir.exists() {
-                std::os::unix::fs::symlink(format!("secant/{trial}"), &dir)?;
-                read(&source)?;
-                continue;
+            match fs::symlink_metadata(&dir) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    std::os::unix::fs::symlink(format!("secant/{trial}"), &dir)?;
+                }
+                result => {
+                    result?;
+                }
             }
+            read(&dir, &setup)?;
+        } else {
+            resume(&dir, &setup)?;
         }
-        solve(&dir, &setup)?;
     }
     // Section A specifies a voltage uncertainty without a response coefficient.
     // Use symmetric medium-grid voltage perturbations with calibrated charge held fixed.
@@ -467,41 +664,66 @@ pub fn vmb13(args: &[String]) -> Result<()> {
         setup.factor = 0.5;
         for (tag, scale) in [("v_lo", 0.97), ("v_hi", 1.03)] {
             let dir = case.join(tag);
-            if dir.join("run_complete").exists() {
-                continue;
-            }
             setup.voltage = voltage * scale;
-            solve(&dir, &setup)?;
+            resume(&dir, &setup)?;
         }
     }
     Ok(())
 }
 
+pub fn uq_setup(key: &str, value: f64) -> Solve {
+    let mut setup = Solve::default();
+    match key {
+        "mu_ion" => setup.mu = value,
+        "V0" => setup.voltage = value,
+        "rho_a" => setup.rho = value,
+        "H" => setup.gap = value,
+        _ => unreachable!(),
+    }
+    setup
+}
+
 pub fn uq() -> Result<()> {
     let base = runs().join("uq");
     let _lock = lock(&base, false)?;
-    let baseline = base.join("baseline");
-    if !baseline.join("run_complete").exists() {
-        solve(&baseline, &Solve::default())?;
-    }
+    resume(&base.join("baseline"), &Solve::default())?;
     for (name, key, _, lo, hi) in INPUTS {
         for (suffix, value) in [("lo", lo), ("hi", hi)] {
-            let dir = base.join(format!("{name}_{suffix}"));
-            if dir.join("run_complete").exists() {
-                continue;
-            }
-            let mut setup = Solve::default();
-            match key {
-                "mu_ion" => setup.mu = value,
-                "V0" => setup.voltage = value,
-                "rho_a" => setup.rho = value,
-                "H" => setup.gap = value,
-                _ => unreachable!(),
-            }
-            solve(&dir, &setup)?;
+            resume(
+                &base.join(format!("{name}_{suffix}")),
+                &uq_setup(key, value),
+            )?;
         }
     }
     Ok(())
+}
+
+pub fn q12_snapshot() -> Result<[Sample; 3]> {
+    let base = q12().join("results/run-r1");
+    let _snapshot = File::open(base.join(".snapshot.lock"))?;
+    _snapshot.try_lock_shared()?;
+    let paths = LEVELS.map(|(tag, _)| base.join(format!("ff_{tag}")));
+    let mut mesh_locks = Vec::new();
+    for dir in &paths {
+        let file = File::open(dir.join(".run.lock"))?;
+        file.try_lock_shared()?;
+        mesh_locks.push(file);
+    }
+    let mut samples = Vec::new();
+    for dir in paths {
+        let runtime: f64 = fs::read_to_string(dir.join("run_complete"))?
+            .trim()
+            .parse()?;
+        if !runtime.is_finite() || runtime < 0. {
+            return Err("invalid Q-12 run completion marker".into());
+        }
+        let sample = read_sample(&dir, 600)?;
+        if !sample.settled() || sample.fy <= 0. || sample.current <= 0. {
+            return Err(format!("invalid or unsettled Q-12 mesh {}", dir.display()).into());
+        }
+        samples.push(sample);
+    }
+    Ok(samples.try_into().ok().unwrap())
 }
 
 pub fn smoke() -> Result<()> {
@@ -559,18 +781,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsettled_secant_trial_cannot_set_charge_or_validate_cached_calibration() -> Result<()> {
+        crate::with_test_dir(|case| {
+            let mut setup = validation_setup(9, 23238.);
+            let trial = case.join("secant/1");
+            fs::create_dir_all(&trial)?;
+            stage(&trial, true)?;
+            fs::write(trial.join("F_vol.dat"), "0 0 1 0\n")?;
+            fs::write(trial.join("I_vol.dat"), "0 1\n")?;
+            fs::write(trial.join("monitor_Q.dat"), "0 1\n".repeat(1200))?;
+            fs::write(trial.join("monitor_I.dat"), "0 1\n0 2\n".repeat(600))?;
+            complete(&trial, &setup, 1200, 3, 0., &fingerprints(&trial, &setup)?)?;
+            // Old runners could accept the first trial solely on its current.
+            fs::write(case.join("rho_w.json"), format!(
+                "{{\"rho_w\": {}, \"target_met\": 1, \"I_target\": 1, \"I_achieved\": 1, \"evaluations\": 1}}",
+                setup.rho
+            ))?;
+            assert!(calibrate(case, &mut setup, 1., false)?.is_none());
+            assert!(calibrate(case, &mut setup, 1., true)?.is_none());
+            assert!(fs::read_to_string(case.join("rho_w.json"))?.contains("unsettled trial"));
+            assert_eq!(setup.rho, RHO);
+            assert!(!case.join("secant/2").exists());
+            setup.voltage += 1.;
+            assert!(calibrate(case, &mut setup, 1., false).is_err());
+            assert!(read(&trial, &setup).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn getdp_force_matches_direct_triangle_quadrature() -> Result<()> {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "q12pr-force-fixture-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir)?;
-        let result = triangle_fixture(&dir);
-        fs::remove_dir_all(&dir)?;
-        result
+        crate::with_test_dir(triangle_fixture)
     }
 
     fn triangle_fixture(dir: &Path) -> Result<()> {

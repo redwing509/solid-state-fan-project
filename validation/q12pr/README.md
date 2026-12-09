@@ -6,13 +6,26 @@ builds with the standard library only.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.89.0
+export CARGO_TARGET_DIR=/workspace/fan-q12/pr-fix1/target
 cargo build --offline --release --manifest-path validation/q12pr/Cargo.toml
-q12pr=validation/q12pr/target/release/q12pr
+q12pr="$CARGO_TARGET_DIR/release/q12pr"
 "$q12pr" extract
 "$q12pr" fit
 "$q12pr" versions
 "$q12pr" estimate
 "$q12pr" smoke
+```
+
+For a clean checkout, put the hash-pinned paper in `validation/sources` before
+running `extract` or `cargo test`. The extraction regression uses Poppler's
+`pdftocairo` against both scored Fig. 9a series and the Fig. 8a data.
+
+```sh
+mkdir -p validation/sources
+curl -fL https://fenix.tecnico.ulisboa.pt/downloadFile/3779579675493/hydrodynamicpinetrees.pdf \
+  -o validation/sources/masuyama_barrett2013_fenix.pdf
+echo '9c4cb27e92e85c29d0d21960e281cc5335ca76f75807f2b42092d1804ff058a8  validation/sources/masuyama_barrett2013_fenix.pdf' | sha256sum -c -
+cargo test --offline --manifest-path validation/q12pr/Cargo.toml
 ```
 
 The estimate command generates meshes only and scales runtimes from Q-12
@@ -32,19 +45,25 @@ The following commands start the full campaign.
 A full nominal V-MB13 invocation runs all three meshes and the two voltage
 sensitivity solves. Each gap directory has one lock and one coarse charge
 calibration shared by all its meshes. Each UQ run holds one lock for the nine
-cases. Completed solves are skipped on rerun. A solve that misses settling
-restarts once at 1,200 steps. An exhausted calibration leaves its trials and
-current residual in the case directory for an inconclusive score.
+cases. Resume reuses completed solves after checking setup and fingerprints.
+For legacy solves it checks the staged GetDP decks, solver command logs and
+the reviewed geometry and tool hashes. An incompatible completion marker
+stops resume with a diagnostic and preserves the existing outputs. A solve
+that misses settling restarts once at 1,200 steps. Only settled calibration
+trials contribute residuals. Resume and scoring replay the calibration chain
+to verify the selected charge. An unsettled trial or exhausted calibration
+gives an inconclusive result.
 
 The frozen rules leave the voltage sensitivity method unspecified. The runner
 uses ±3% voltage at fixed calibrated charge on the medium mesh and treats the
 central half-change as a standard uncertainty. V-MB13 scores undefined
-GCI as inconclusive. UQ applies run-r1 relative force GCI to each baseline
-quantity, combines standard deviations in quadrature, and widens each
-empirical percentile endpoint by twice the absolute numerical uncertainty.
-The UQ report shows the frozen inverse-mobility test for K. The equation for K
-instead implies constant K when force is constant and current is proportional
-to mobility.
+GCI as inconclusive and reports negative apparent order as a convergence
+finding. UQ recomputes relative force GCI from the three locked run-r1 meshes,
+combines it with each baseline quantity's propagated standard deviations in
+quadrature, and widens each empirical percentile endpoint by twice the
+absolute numerical uncertainty. The 20% MC/RSS gate compares the input-only
+standard deviations. The UQ reports label the preregistration mobility erratum
+and check constant K and inverse-mobility force per wire current at fixed H.
 
 The Fig. 9a glyphs are extracted in the plotted units of mN and mA. Their ratio
 is numerically N/A. The Fig. 8a point at 9 cm gives 10 mN divided by about

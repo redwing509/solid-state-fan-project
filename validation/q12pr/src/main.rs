@@ -36,6 +36,25 @@ fn sha(path: &std::path::Path) -> Result<String> {
         .into())
 }
 
+fn atomic_write(path: &std::path::Path, body: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        std::process::id()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    Ok(result?)
+}
+
 fn number(json: &str, key: &str) -> Result<f64> {
     let (_, tail) = json
         .split_once(&format!("\"{key}\""))
@@ -52,6 +71,18 @@ fn number(json: &str, key: &str) -> Result<f64> {
         return Err(format!("nonfinite {key}").into());
     }
     Ok(value)
+}
+
+#[cfg(test)]
+fn with_test_dir(test: impl FnOnce(&std::path::Path) -> Result<()>) -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("q12pr-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let result = test(&dir);
+    fs::remove_dir_all(&dir)?;
+    result
 }
 
 fn versions() -> Result<()> {
@@ -73,6 +104,13 @@ fn versions() -> Result<()> {
         let version = output(Command::new(path).arg("--version"))?;
         report += &format!("- {name} {version} (SHA-256 `{}`)\n", sha(path.as_ref())?);
     }
+    report += &format!(
+        "- {}\n",
+        output(Command::new("pdftocairo").arg("-v"))?
+            .lines()
+            .next()
+            .ok_or("missing Poppler version")?
+    );
     for name in ["rustc", "cargo"] {
         report += &format!("- {}\n", output(Command::new(name).arg("--version"))?);
     }

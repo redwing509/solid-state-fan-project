@@ -1,24 +1,31 @@
 use crate::{
+    atomic_write,
     math::grid,
-    number, root,
+    root,
     run::{self, Sample, H, INPUTS, LEVELS, MU, MU_HI, MU_LO},
     Result,
 };
-use std::{fmt::Write, fs, path::Path};
+use std::{fmt::Write, path::Path};
 
 const LIMIT: f64 = 0.1;
 
 fn write_summary(name: &str, verdict: &str, entries: &[String], markdown: &str) -> Result<()> {
     let base = root().join(format!("validation/{name}_SUMMARY"));
-    fs::write(
-        base.with_extension("json"),
-        format!(
-            "{{\n  \"verdict\": \"{verdict}\",\n  \"results\": [{}]\n}}\n",
+    let (metadata, note) = if name == "UQ" {
+        (format!("  \"seed\": \"{SEED:#x}\",\n  \"draw_count\": {DRAW_COUNT},\n  \"mobility_erratum\": \"{MOBILITY_ERRATUM}\",\n"),
+         format!("\n{DRAW_COUNT} draws, seed `{SEED:#x}`. {MOBILITY_ERRATUM}\n"))
+    } else {
+        (String::new(), String::new())
+    };
+    atomic_write(
+        &base.with_extension("json"),
+        &format!(
+            "{{\n  \"verdict\": \"{verdict}\",\n{metadata}  \"results\": [{}]\n}}\n",
             entries.join(",\n")
         ),
     )?;
-    let report = format!("# {name} — {verdict}\n\n{markdown}");
-    fs::write(base.with_extension("md"), &report)?;
+    let report = format!("# {name} — {verdict}\n\n{markdown}{note}");
+    atomic_write(&base.with_extension("md"), &report)?;
     print!("{report}");
     Ok(())
 }
@@ -35,12 +42,27 @@ fn current_met(sample: Sample, target: f64) -> bool {
 fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)> {
     let (measured, u_d, voltage) = run::measured(d)?;
     let target = 0.010 / measured / 0.40;
-    let levels = LEVELS.map(|(tag, _)| run::read(&case.join(tag)));
-    let [coarse, medium, fine] = levels;
+    let mut setup = run::validation_setup(d, voltage);
+    if run::calibrate(case, &mut setup, target, false)?.is_none() {
+        return Ok((
+            format!("{{\"d_cm\": {d}, \"verdict\": \"INCONCLUSIVE\", \"reason\": \"calibration inconclusive\"}}"),
+            format!("| {d} | INCONCLUSIVE | | | | | | | | | Calibration inconclusive |\n"),
+            "INCONCLUSIVE",
+        ));
+    }
+    let [coarse, medium, fine] = LEVELS.map(|(tag, factor)| {
+        setup.factor = factor;
+        run::read(&case.join(tag), &setup)
+    });
     let [coarse, medium, fine] = [coarse?, medium?, fine?];
-    let radius = run::read(&case.join("R0.6/f0p5"))?;
-    let lo = run::read(&case.join("v_lo"))?;
-    let hi = run::read(&case.join("v_hi"))?;
+    setup.factor = 0.5;
+    setup.radius = 0.6;
+    let radius = run::read(&case.join("R0.6/f0p5"), &setup)?;
+    setup.radius = 1.;
+    setup.voltage = voltage * 0.97;
+    let lo = run::read(&case.join("v_lo"), &setup)?;
+    setup.voltage = voltage * 1.03;
+    let hi = run::read(&case.join("v_hi"), &setup)?;
     let medium_s = medium.statistic();
     let samples = [coarse, medium, fine, radius, lo, hi];
     if samples
@@ -50,7 +72,7 @@ fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)
         return Err("invalid force-to-current statistic".into());
     }
     let values = [coarse, medium, fine].map(Sample::statistic);
-    let (richardson, gci, change) = grid(values);
+    let (richardson, gci, change, order) = grid(values);
     let s = richardson.unwrap_or(values[2]);
     let u_r = ((radius.statistic() / medium_s) - 1.).abs() / 3_f64.sqrt();
     let u_v = ((hi.statistic() - lo.statistic()) / (2. * medium_s)).abs();
@@ -76,14 +98,23 @@ fn validation_case(d: u32, case: &Path) -> Result<(String, String, &'static str)
         value.map_or("null".into(), |v| v.to_string())
     }
     let interval_json = interval.map_or("null".into(), |v| format!("{v:?}"));
-    let entry=format!("{{\"d_cm\": {d}, \"verdict\": \"{verdict}\", \"D\": {measured}, \"V\": {voltage}, \"I_target\": {target}, \"S\": {s}, \"S_meshes\": {values:?}, \"richardson\": {}, \"fine_change\": {change}, \"u_num\": {}, \"u_mu\": {}, \"u_V\": {u_v}, \"u_R\": {u_r}, \"u_input\": {u_input}, \"u_D\": {u_d}, \"u_val\": {}, \"E\": {e}, \"delta_model\": {interval_json}, \"settled\": {settled}, \"current_met\": {current_ok}}}",
-        nullable(richardson),nullable(gci),u_mu(),nullable(u_val));
-    let row=format!("| {d} | {verdict} | {measured:.5} | {s:.5} | {e:.5} | {} | {interval_json} | {settled} | {current_ok} |\n",nullable(u_val));
+    let negative_order = order.is_some_and(|p| p < 0.);
+    let mut findings = Vec::new();
+    if gci.is_none() {
+        findings.push("Undefined GCI");
+    }
+    if negative_order {
+        findings.push("Negative apparent order");
+    }
+    let findings = findings.join(", ");
+    let entry=format!("{{\"d_cm\": {d}, \"verdict\": \"{verdict}\", \"D\": {measured}, \"V\": {voltage}, \"I_target\": {target}, \"S\": {s}, \"S_meshes\": {values:?}, \"richardson\": {}, \"fine_change\": {change}, \"p\": {}, \"negative_order_finding\": {negative_order}, \"gci_defined\": {}, \"u_num\": {}, \"u_mu\": {}, \"u_V\": {u_v}, \"u_R\": {u_r}, \"u_input\": {u_input}, \"u_D\": {u_d}, \"u_val\": {}, \"E\": {e}, \"delta_model\": {interval_json}, \"settled\": {settled}, \"current_met\": {current_ok}}}",
+        nullable(richardson),nullable(order),gci.is_some(),nullable(gci),u_mu(),nullable(u_val));
+    let row=format!("| {d} | {verdict} | {measured:.5} | {s:.5} | {e:.5} | {} | {interval_json} | {settled} | {current_ok} | {} | {findings} |\n",nullable(u_val),nullable(order));
     Ok((entry, row, verdict))
 }
 
 pub fn vmb13() -> Result<()> {
-    let mut rows=String::from("| Gap cm | Verdict | D N/A | S N/A | E | u_val | Model error interval | Settled | Current met |\n|---:|---|---:|---:|---:|---:|---|---|---|\n");
+    let mut rows=String::from("| Gap cm | Verdict | D N/A | S N/A | E | u_val | Model error interval | Settled | Current met | Order | Convergence findings |\n|---:|---|---:|---:|---:|---:|---|---|---|---:|---|\n");
     let mut entries = Vec::new();
     let mut verdict = "PASS";
     for d in [9, 15] {
@@ -94,7 +125,7 @@ pub fn vmb13() -> Result<()> {
             Err(error) => {
                 eprintln!("d={d}: {error}");
                 (format!("{{\"d_cm\": {d}, \"verdict\": \"INCONCLUSIVE\", \"reason\": \"missing, busy, or invalid inputs\"}}"),
-                  format!("| {d} | INCONCLUSIVE | | | | | | | |\n"),"INCONCLUSIVE")
+                  format!("| {d} | INCONCLUSIVE | | | | | | | | | Inputs missing, busy, or invalid |\n"),"INCONCLUSIVE")
             }
         };
         if decision == "FAIL" || (decision == "INCONCLUSIVE" && verdict == "PASS") {
@@ -154,10 +185,15 @@ impl Rng {
 }
 
 const DRAW_COUNT: usize = 200_000;
+const MOBILITY_ERRATUM: &str =
+    "Preregistration mobility erratum. At fixed H, Fy/I_wire scales as 1/mu and K is constant.";
+
 struct Propagation {
     mean: f64,
     sd: f64,
     rss: f64,
+    sd_input: f64,
+    rss_input: f64,
     interval: [f64; 2],
     discrepancy: f64,
     u_num: f64,
@@ -190,31 +226,54 @@ fn propagate(base: f64, response: [Quadratic; 4], gci: f64) -> Propagation {
     let mc_variance =
         draws.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / (DRAW_COUNT - 1) as f64;
     let u_num = gci * base.abs();
-    let sd = mc_variance.sqrt().hypot(u_num);
-    let rss = rss_variance.sqrt().hypot(u_num);
+    let sd_input = mc_variance.sqrt();
+    let rss_input = rss_variance.sqrt();
+    let sd = sd_input.hypot(u_num);
+    let rss = rss_input.hypot(u_num);
     draws.sort_unstable_by(f64::total_cmp);
     let quantile = |p: f64| {
         let index = p * (DRAW_COUNT - 1) as f64;
         let i = index.floor() as usize;
         draws[i] + index.fract() * (draws[i + 1] - draws[i])
     };
-    let discrepancy = if rss == 0. {
-        if sd == 0. {
+    let discrepancy = sd_discrepancy(sd_input, rss_input);
+    Propagation {
+        mean,
+        sd,
+        rss,
+        sd_input,
+        rss_input,
+        interval: [quantile(0.025) - 2. * u_num, quantile(0.975) + 2. * u_num],
+        discrepancy,
+        u_num,
+    }
+}
+
+fn sd_discrepancy(mc: f64, rss: f64) -> f64 {
+    if rss == 0. {
+        if mc == 0. {
             0.
         } else {
             1.
         }
     } else {
-        (sd / rss - 1.).abs()
-    };
-    Propagation {
-        mean,
-        sd,
-        rss,
-        interval: [quantile(0.025) - 2. * u_num, quantile(0.975) + 2. * u_num],
-        discrepancy,
-        u_num,
+        (mc / rss - 1.).abs()
     }
+}
+
+fn uq_verdict(discrepancy: f64) -> &'static str {
+    if discrepancy > 0.2 {
+        "FAIL"
+    } else {
+        "PASS"
+    }
+}
+
+fn mobility_deviations(base: [f64; 3], values: [f64; 3], mu: f64) -> [f64; 4] {
+    let scale = mu / MU;
+    let expected = [base[0], base[1] * scale, base[2], base[0] / base[1] / scale];
+    let actual = [values[0], values[1], values[2], values[0] / values[1]];
+    std::array::from_fn(|i| (actual[i] / expected[i] - 1.).abs())
 }
 
 fn quantities(sample: Sample, mu: f64, h: f64) -> [f64; 3] {
@@ -243,25 +302,25 @@ pub fn uq() -> Result<()> {
 }
 
 fn uq_case(dir: &Path) -> Result<(Vec<String>, String, &'static str)> {
-    let baseline = run::read(&dir.join("baseline"))?;
+    let baseline = run::read(&dir.join("baseline"), &run::Solve::default())?;
     let base = quantities(baseline, MU, H);
-    let q12 = root().join("engines/getdp-e01/q12/results/run-r1");
-    let summary = fs::read_to_string(q12.join("Q12_SUMMARY.json"))?;
-    let gci = number(&summary, "gci_fine")?;
+    if base
+        .into_iter()
+        .any(|value| !value.is_finite() || value <= 0.)
+    {
+        return Err("invalid UQ baseline quantities".into());
+    }
+    let snapshot = run::q12_snapshot()?;
+    let (_, gci, _, order) = grid(snapshot.map(|sample| sample.fy));
+    let gci = gci.ok_or("undefined Q-12 force GCI")?;
     let tolerance = 1e-6;
-    for (file, value, index) in [
-        ("F_vol.dat", baseline.fy, 2),
-        ("I_vol.dat", baseline.current, 1),
+    for (name, value, reference) in [
+        ("Fy", baseline.fy, snapshot[0].fy),
+        ("I_wire", baseline.current, snapshot[0].current),
     ] {
-        let table = fs::read_to_string(q12.join("ff_f1").join(file))?;
-        let reference: f64 = table
-            .split_whitespace()
-            .nth(index)
-            .ok_or("missing run-r1 value")?
-            .parse()?;
         if (value / reference - 1.).abs() > tolerance {
             return Err(format!(
-                "baseline differs from run-r1 in {file} by more than {tolerance} relative"
+                "baseline differs from run-r1 in {name} by more than {tolerance} relative"
             )
             .into());
         }
@@ -270,13 +329,13 @@ fn uq_case(dir: &Path) -> Result<(Vec<String>, String, &'static str)> {
         linear: 0.,
         square: 0.,
     }; 4]; 3];
-    let mut identity = [0_f64; 3];
+    let mut identity = [0_f64; 4];
     if !baseline.settled() {
         return Err("unsettled UQ baseline".into());
     }
-    for (j, (name, _, nominal, lo, hi)) in INPUTS.into_iter().enumerate() {
-        let lower = run::read(&dir.join(format!("{name}_lo")))?;
-        let upper = run::read(&dir.join(format!("{name}_hi")))?;
+    for (j, (name, key, nominal, lo, hi)) in INPUTS.into_iter().enumerate() {
+        let lower = run::read(&dir.join(format!("{name}_lo")), &run::uq_setup(key, lo))?;
+        let upper = run::read(&dir.join(format!("{name}_hi")), &run::uq_setup(key, hi))?;
         if !lower.settled() || !upper.settled() {
             return Err(format!("unsettled UQ input {name}").into());
         }
@@ -289,8 +348,8 @@ fn uq_case(dir: &Path) -> Result<(Vec<String>, String, &'static str)> {
         };
         let a = output(lower, lo);
         let b = output(upper, hi);
-        if a.into_iter().chain(b).any(|v| !v.is_finite()) {
-            return Err("nonfinite UQ response".into());
+        if a.into_iter().chain(b).any(|v| !v.is_finite() || v <= 0.) {
+            return Err("invalid UQ response quantity".into());
         }
         for k in 0..3 {
             response[k][j] = Quadratic::fit(
@@ -302,42 +361,116 @@ fn uq_case(dir: &Path) -> Result<(Vec<String>, String, &'static str)> {
         }
         if name == "mu" {
             for (input, values) in [(lo, a), (hi, b)] {
-                let expected = [base[0], base[1] * input / MU, base[2] * MU / input];
-                for k in 0..3 {
-                    identity[k] = identity[k].max((values[k] / expected[k] - 1.).abs());
+                for (max, deviation) in identity
+                    .iter_mut()
+                    .zip(mobility_deviations(base, values, input))
+                {
+                    *max = max.max(deviation);
                 }
             }
         }
     }
     let mut entries = Vec::new();
-    let mut report=String::from("| Quantity | Verdict | Mean | SD incl. GCI | RSS SD incl. GCI | Widened 95% interval | Mobility identity deviation |\n|---|---|---:|---:|---:|---|---:|\n");
+    let mut report=String::from("| Quantity | Verdict | Mean | MC input SD | RSS input SD | MC/RSS discrepancy | SD incl. GCI | RSS SD incl. GCI | Widened 95% interval | Mobility identity deviation |\n|---|---|---:|---:|---:|---:|---:|---:|---|---:|\n");
     let mut verdict = "PASS";
     for (k, name) in ["Fy", "I_wire", "K"].into_iter().enumerate() {
         let m = propagate(base[k], response[k], gci);
         let finding = identity[k] > 0.005;
-        let line = if m.discrepancy > 0.2 { "FAIL" } else { "PASS" };
+        let line = uq_verdict(m.discrepancy);
         if line == "FAIL" {
             verdict = "FAIL";
         }
         let (mean, sd, rss, interval, discrepancy, u_num) =
             (m.mean, m.sd, m.rss, m.interval, m.discrepancy, m.u_num);
+        let Propagation {
+            sd_input,
+            rss_input,
+            ..
+        } = m;
         writeln!(
             report,
-            "| {name} | {line} | {mean:.7e} | {sd:.7e} | {rss:.7e} | [{:.7e}, {:.7e}] | {:.3}%{} |",
+            "| {name} | {line} | {mean:.7e} | {sd_input:.7e} | {rss_input:.7e} | {:.3}% | {sd:.7e} | {rss:.7e} | [{:.7e}, {:.7e}] | {:.3}%{} |",
+            100. * discrepancy,
             interval[0],
             interval[1],
             100. * identity[k],
             if finding { " (finding)" } else { "" }
         )?;
-        entries.push(format!("{{\"quantity\": \"{name}\", \"verdict\": \"{line}\", \"mean\": {mean}, \"sd\": {sd}, \"rss_sd\": {rss}, \"rss_discrepancy\": {discrepancy}, \"interval_95\": {interval:?}, \"u_num\": {u_num}, \"mobility_identity_deviation\": {}, \"mobility_identity_finding\": {finding}}}",identity[k]));
+        entries.push(format!("{{\"quantity\": \"{name}\", \"verdict\": \"{line}\", \"mean\": {mean}, \"sd\": {sd}, \"rss_sd\": {rss}, \"sd_input\": {sd_input}, \"rss_sd_input\": {rss_input}, \"rss_discrepancy\": {discrepancy}, \"interval_95\": {interval:?}, \"u_num\": {u_num}, \"mobility_identity_deviation\": {}, \"mobility_identity_finding\": {finding}}}",identity[k]));
     }
-    report+=&format!("\n{DRAW_COUNT} samples, seed `{SEED:#x}`. Additive quadratic responses neglect interactions. The mobility check applies the frozen inverse-mobility expectation for K. The definition of K gives constant K if force is constant and current is proportional to mobility at fixed H.\n");
+    let inverse = identity[3];
+    let finding = inverse > 0.005;
+    let negative_order = order.is_some_and(|p| p < 0.);
+    let order = order.map_or("null".into(), |p| p.to_string());
+    entries.push(format!("{{\"quantity\": \"Fy/I_wire\", \"mobility_identity_deviation\": {inverse}, \"mobility_identity_finding\": {finding}}}"));
+    writeln!(
+        report,
+        "\nInverse-mobility Fy/I_wire deviation {:.3}%{}.",
+        100. * inverse,
+        if finding { " (finding)" } else { "" }
+    )?;
+    writeln!(
+        report,
+        "\nRun-r1 force GCI {gci:.5}, apparent order {order}{}.",
+        if negative_order {
+            " (negative-order finding)"
+        } else {
+            ""
+        }
+    )?;
+    report += "\nAdditive quadratic responses neglect interactions. The MC/RSS gate compares the input-only standard deviations.\n";
     Ok((entries, report, verdict))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn constant_k_and_inverse_force_to_current_pass_mobility_check() {
+        let nominal = Sample {
+            fx: 0.,
+            fy: 2.,
+            current: 0.5,
+            settle_i: 0.,
+            settle_q: 0.,
+        };
+        let base = quantities(nominal, MU, H);
+        for mu in [MU_LO, MU_HI] {
+            let sample = Sample {
+                current: nominal.current * mu / MU,
+                ..nominal
+            };
+            let values = quantities(sample, mu, H);
+            assert!(mobility_deviations(base, values, mu)
+                .into_iter()
+                .all(|d| d < 1e-12));
+            let incorrect = [values[0], values[1], base[2] * MU / mu];
+            assert!(mobility_deviations(base, incorrect, mu)[2] > 0.005);
+        }
+    }
+
+    #[test]
+    fn numerical_uncertainty_cannot_mask_failed_sd_gate() {
+        let mut response = [Quadratic {
+            linear: 0.,
+            square: 0.,
+        }; 4];
+        response[1] = Quadratic {
+            linear: 1. / 0.03,
+            square: 650.,
+        };
+        let input = propagate(100., response, 0.);
+        let widened = propagate(100., response, 0.02);
+        assert!(sd_discrepancy(widened.sd, widened.rss) < 0.2);
+        assert_eq!(widened.discrepancy, input.discrepancy);
+        assert_eq!(uq_verdict(widened.discrepancy), "FAIL");
+        assert_eq!(uq_verdict(0.2), "PASS");
+        assert_eq!(
+            widened.interval,
+            [input.interval[0] - 4., input.interval[1] + 4.]
+        );
+    }
+
     #[test]
     fn asymmetric_quadratic() {
         let q = Quadratic::fit(-0.1, 0.2, -0.17, 0.52);

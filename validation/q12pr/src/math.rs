@@ -89,21 +89,21 @@ pub fn fit() -> Result<()> {
     Ok(())
 }
 
-pub fn grid([coarse, medium, fine]: [f64; 3]) -> (Option<f64>, Option<f64>, f64) {
+pub fn grid([coarse, medium, fine]: [f64; 3]) -> (Option<f64>, Option<f64>, f64, Option<f64>) {
     let first = medium - coarse;
     let second = fine - medium;
     let change = (second / fine).abs();
     if first == 0. && second == 0. {
-        return (None, Some(0.), change);
+        return (None, Some(0.), change, None);
     }
     if first * second <= 0. {
-        return (None, None, change);
+        return (None, None, change, None);
     }
     let ratio = first / second;
     let p = ratio.log2();
     let gci = (ratio != 1.).then(|| 1.25 * change / (ratio - 1.).abs());
     let richardson = (p > 0.5).then(|| fine + second / (ratio - 1.));
-    (richardson, gci, change)
+    (richardson, gci, change, Some(p))
 }
 
 #[cfg(test)]
@@ -118,6 +118,8 @@ mod tests {
             (3., 11.),
             (4., 12.),
             (5., 13.),
+            (6., 14.),
+            (7., 15.),
         ])
         .unwrap();
         assert_eq!(
@@ -129,14 +131,14 @@ mod tests {
     fn gci_negative_and_singular() {
         assert_eq!(
             grid([1.01171875, 1.0078125, 1.]),
-            (None, Some(0.01953125), 0.0078125)
+            (None, Some(0.01953125), 0.0078125, Some(-1.))
         );
         assert_eq!(grid([3., 2., 1.]).1, None);
         assert_eq!(grid([1., 2., 1.]).1, None);
     }
     #[test]
     fn extrapolate() {
-        let (r, g, _) = grid([1.0625, 1.015625, 1.00390625]);
+        let (r, g, _, _) = grid([1.0625, 1.015625, 1.00390625]);
         assert_eq!(r, Some(1.));
         assert!((g.unwrap() - 1.25 / 257.).abs() < 1e-12);
     }

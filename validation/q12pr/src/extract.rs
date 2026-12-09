@@ -171,20 +171,26 @@ fn markers(paths: &[Path], color: &str, bounds: [f64; 4], shape: &str) -> Vec<Po
 pub fn extract() -> Result<()> {
     let validation = root().join("validation");
     let pdf = validation.join("sources/masuyama_barrett2013_fenix.pdf");
-    let hash = sha(&pdf)?;
+    extract_into(&pdf, &validation.join("runs/svg"), &validation.join("data"))
+}
+
+fn extract_into(
+    pdf: &std::path::Path,
+    svg_dir: &std::path::Path,
+    data: &std::path::Path,
+) -> Result<()> {
+    let hash = sha(pdf)?;
     if hash != "9c4cb27e92e85c29d0d21960e281cc5335ca76f75807f2b42092d1804ff058a8" {
         return Err("unexpected PDF checksum".into());
     }
-    let svg_dir = validation.join("runs/svg");
-    let data = validation.join("data");
-    fs::create_dir_all(&svg_dir)?;
-    fs::create_dir_all(&data)?;
+    fs::create_dir_all(svg_dir)?;
+    fs::create_dir_all(data)?;
     for page in ["11", "10"] {
         let svg = svg_dir.join(format!("p{page}.svg"));
         output(
             Command::new("pdftocairo")
                 .args(["-svg", "-f", page, "-l", page])
-                .arg(&pdf)
+                .arg(pdf)
                 .arg(&svg),
         )?;
         let body = fs::read_to_string(svg)?;
@@ -328,6 +334,37 @@ fn fig8(paths: &[Path], csv: &mut String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_pdf_reproduces_scored_series() -> Result<()> {
+        crate::with_test_dir(|dir| {
+            let validation = root().join("validation");
+            extract_into(
+                &validation.join("sources/masuyama_barrett2013_fenix.pdf"),
+                &dir.join("svg"),
+                dir,
+            )?;
+            for name in ["masuyama2013_fig9a.csv", "fig8a_positive.csv"] {
+                let expected = fs::read_to_string(validation.join("data").join(name))?;
+                let actual = fs::read_to_string(dir.join(name))?;
+                let rows = |csv: &str| {
+                    csv.lines()
+                        .filter(|line| {
+                            !line.starts_with('#')
+                                && (name == "fig8a_positive.csv"
+                                    || line.starts_with("9,")
+                                    || line.starts_with("15,"))
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                let expected = rows(&expected);
+                assert!(!expected.is_empty());
+                assert_eq!(rows(&actual), expected);
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn extracts_transformed_cross_once_and_rejects_line() {
         let tags = [
