@@ -7,7 +7,7 @@ FACTORS=${FACTORS:-"1 0.5 0.25"}
 OUT=${OUT:-"$ROOT/results/run-r1"}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export OMP_NUM_THREADS=${GETDP_THREADS:-3} OPENBLAS_NUM_THREADS=${GETDP_THREADS:-3} MKL_NUM_THREADS=${GETDP_THREADS:-3}
 
 for factor in $FACTORS; do
   case "$factor" in
