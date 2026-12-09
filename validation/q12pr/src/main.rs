@@ -1,0 +1,114 @@
+mod extract;
+mod math;
+mod run;
+mod score;
+
+use std::{error::Error, fs, path::PathBuf, process::Command};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn output(command: &mut Command) -> Result<String> {
+    let result = command.output()?;
+    if !result.status.success() {
+        return Err(format!("{command:?}: {}", String::from_utf8_lossy(&result.stderr)).into());
+    }
+    Ok(String::from_utf8(if result.stdout.is_empty() {
+        result.stderr
+    } else {
+        result.stdout
+    })?
+    .trim()
+    .into())
+}
+
+fn sha(path: &std::path::Path) -> Result<String> {
+    Ok(output(Command::new("sha256sum").arg(path))?
+        .split_whitespace()
+        .next()
+        .ok_or("missing checksum")?
+        .into())
+}
+
+fn number(json: &str, key: &str) -> Result<f64> {
+    let (_, tail) = json
+        .split_once(&format!("\"{key}\""))
+        .ok_or_else(|| format!("missing {key}"))?;
+    let (_, value) = tail.split_once(':').ok_or("missing JSON value")?;
+    let value: f64 = value
+        .trim_start()
+        .split([',', '}', '\n'])
+        .next()
+        .unwrap()
+        .trim()
+        .parse()?;
+    if !value.is_finite() {
+        return Err(format!("nonfinite {key}").into());
+    }
+    Ok(value)
+}
+
+fn versions() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let header = BufReader::new(fs::File::open("/workspace/fan-q12/case/40000/V")?);
+    let foam = header
+        .lines()
+        .take(10)
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find_map(|line| {
+            line.split_once("Version:")
+                .and_then(|(_, tail)| tail.split_whitespace().next())
+                .map(str::to_owned)
+        })
+        .ok_or("OpenFOAM header missing version")?;
+    let mut report = format!("# Q-12 validation versions\n\n- OpenFOAM v{foam}\n");
+    for (name, path) in [("Gmsh", run::GMSH), ("GetDP", run::GETDP)] {
+        let version = output(Command::new(path).arg("--version"))?;
+        report += &format!("- {name} {version} (SHA-256 `{}`)\n", sha(path.as_ref())?);
+    }
+    for name in ["rustc", "cargo"] {
+        report += &format!("- {}\n", output(Command::new(name).arg("--version"))?);
+    }
+    report += &format!(
+        "- Git HEAD at generation `{}`\n",
+        output(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root())
+        )?
+    );
+    for name in [
+        "masuyama_barrett2013_fenix.pdf",
+        "masuyama_barrett2013_ESM.pdf",
+    ] {
+        report += &format!(
+            "- {name} (SHA-256 `{}`)\n",
+            sha(&root().join("validation/sources").join(name))?
+        );
+    }
+    fs::write(root().join("validation/VERSIONS.md"), report)?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "extract" => extract::extract(),
+        [cmd] if cmd == "fit" => math::fit(),
+        [cmd, rest @ ..] if cmd == "run-vmb13" => run::vmb13(rest),
+        [cmd] if cmd == "run-uq" => run::uq(),
+        [cmd] if cmd == "score-vmb13" => score::vmb13(),
+        [cmd] if cmd == "score-uq" => score::uq(),
+        [cmd] if cmd == "versions" => versions(),
+        [cmd] if cmd == "smoke" => run::smoke(),
+        [cmd] if cmd == "estimate" => run::estimate(),
+        _ => Err("usage: q12pr extract|fit|run-vmb13 --d 9|15 [--mesh f1|f0p5|f0p25] [--R radius]|run-uq|score-vmb13|score-uq|versions|smoke|estimate".into()),
+    }
+}
