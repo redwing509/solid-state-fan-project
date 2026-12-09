@@ -1,16 +1,13 @@
-V0 = 12000;
-rho_a = 4.465e-5;
-mu_ion = 1.8e-4;
+DefineConstant[V0 = 12000, rho_a = 4.465e-5, mu_ion = 1.8e-4, H = 0.1143, n_steps = 600];
 eps0 = 8.854e-12;
 rw = 0.001;
 DefineConstant[lc_factor = 1, use_v_init = 0];
 h_mesh = 5e-5 * lc_factor;
-n_steps = 600;
 inv_dt = 1e4;
 mon_r1 = 2 * rw;
 mon_r2 = 8 * rw;
 probe_x = 0;
-probe_y = 0.05715;
+probe_y = H / 2;
 
 Function {
   If (use_v_init)

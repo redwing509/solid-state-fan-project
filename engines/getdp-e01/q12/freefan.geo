@@ -3,7 +3,9 @@ If (!Exists(lc_factor))
   lc_factor = 1;
 EndIf
 rw = 0.001;
-H = 0.1143;
+If (!Exists(H))
+  H = 0.1143;
+EndIf
 xmin = -0.2286;
 xmax = 0.2286;
 lc_w = 5e-5 * lc_factor;

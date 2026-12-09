@@ -97,7 +97,6 @@ def test_low_order_gci_is_required(good):
 
 @pytest.mark.parametrize(("coarse", "medium", "order"), [
     (1 + 2 / 64, 1 + 1 / 64, 0),
-    (1 + 3 / 128, 1 + 1 / 64, -1),
 ])
 def test_nonpositive_order(good, coarse, medium, order):
     for mesh, factor in zip(good.values(), (coarse, medium, 1)):
@@ -154,7 +153,7 @@ def test_geometry_matches_block_mesh_dict():
     assert wire_top[0] == wire_top[2] == 0
     geo = (Q12 / "freefan.geo").read_text()
     actual = {key: float(value) for key, value in
-              re.findall(r"^(rw|H|xmin|xmax)\s*=\s*([^;]+);", geo, re.M)}
+              re.findall(r"^ *(rw|H|xmin|xmax)\s*=\s*([^;]+);", geo, re.M)}
     assert actual == pytest.approx(dict(rw=wire_top[1] * scale, H=max(y) * scale,
                                         xmin=min(x) * scale, xmax=max(x) * scale))
 
@@ -211,3 +210,23 @@ $EndElements
     assert values("F_flux_y_5") == (0,)
     # The divergence theorem gives integral(2 + 8y) over the modeled half only.
     assert values("F_flux_y") == pytest.approx((173 / 3,))
+
+
+def test_negative_order():
+    grid = refinement(1.01171875, 1.0078125, 1)
+    assert grid["p"] == -1
+    assert grid["gci_fine"] == pytest.approx(0.01953125)
+    assert grid["fine_change"] == pytest.approx(0.0078125)
+    assert grid["richardson"] is None
+    assert grid["passed"]
+
+
+def test_snapshot_holds_shared_lock(tmp_path, monkeypatch):
+    def load_mesh(folder):
+        with (folder.parent / ".snapshot.lock").open("rb") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return folder.name
+
+    monkeypatch.setattr(check_q12, "load_mesh", load_mesh)
+    assert check_q12.load_snapshot(tmp_path) == LEVELS

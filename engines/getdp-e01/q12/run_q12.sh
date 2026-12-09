@@ -9,6 +9,9 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 export OMP_NUM_THREADS=${GETDP_THREADS:-3} OPENBLAS_NUM_THREADS=${GETDP_THREADS:-3} MKL_NUM_THREADS=${GETDP_THREADS:-3}
 
+exec 8>"$OUT/.snapshot.lock"
+flock -n 8
+
 for factor in $FACTORS; do
   case "$factor" in
     1|0.5|0.25) ;;

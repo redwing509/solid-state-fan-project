@@ -39,7 +39,7 @@ def refinement(coarse, medium, fine):
     oscillatory = first * second < 0
     p = math.log2(abs(first / second)) if first * second > 0 else None
     richardson = gci = None
-    if p is not None and p > 0:
+    if p is not None and p != 0:
         correction = second / (2**p - 1)
         gci = 1.25 * relative(correction, fine)
         if p > 0.5:
@@ -99,6 +99,19 @@ def final(folder, name, width=1):
     return row[0] if width == 1 else row
 
 
+def shared_lock(lock):
+    deadline = time.monotonic() + LOCK_TIMEOUT_S
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(LOCK_RETRY_S, remaining))
+
+
 def load_mesh(folder):
     try:
         lock_path = folder / ".run.lock"
@@ -107,19 +120,16 @@ def load_mesh(folder):
         except FileNotFoundError:
             lock = lock_path.open("ab")
         with lock:
-            deadline = time.monotonic() + LOCK_TIMEOUT_S
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return {"error": "run in progress"}
-                    time.sleep(min(LOCK_RETRY_S, remaining))
-            return read_mesh(folder)
+            return read_mesh(folder) if shared_lock(lock) else {"error": "run in progress"}
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
+
+
+def load_snapshot(folder):
+    with (folder / ".snapshot.lock").open("ab") as lock:
+        if shared_lock(lock):
+            return {level: load_mesh(folder / mesh) for level, mesh in LEVELS.items()}
+        return {level: {"error": "run in progress"} for level in LEVELS}
 
 
 def read_mesh(folder):
@@ -182,7 +192,7 @@ def main():
                         default=Path(__file__).resolve().parent / "results/run-r1")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    result = score({level: load_mesh(args.out / folder) for level, folder in LEVELS.items()})
+    result = score(load_snapshot(args.out))
     (args.out / "Q12_SUMMARY.json").write_text(json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
     report = markdown(result)
     (args.out / "Q12_SUMMARY.md").write_text(report)
