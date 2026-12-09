@@ -1,0 +1,6 @@
+sources/*.pdf
+sources/*.svg
+sources/*.png
+sources/*.txt
+runs/
+target/
