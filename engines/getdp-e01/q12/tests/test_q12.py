@@ -1,3 +1,4 @@
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import pytest
 
 Q12 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q12))
+import check_q12
 from check_q12 import CURRENT, LEVELS, STEPS, refinement, score, settle_change
 from boundary_force import main as write_boundary_forces
 
@@ -93,12 +95,46 @@ def test_low_order_gci_is_required(good):
     assert result["verdict"] == "INCONCLUSIVE"
 
 
-def test_zero_order():
-    grid = refinement(1 + 2 / 64, 1 + 1 / 64, 1)
-    assert grid["p"] == 0
+@pytest.mark.parametrize(("coarse", "medium", "order"), [
+    (1 + 2 / 64, 1 + 1 / 64, 0),
+    (1 + 3 / 128, 1 + 1 / 64, -1),
+])
+def test_nonpositive_order(good, coarse, medium, order):
+    for mesh, factor in zip(good.values(), (coarse, medium, 1)):
+        mesh["fy"] = factor / 64
+    result = score(good)
+    grid = result["refinement"]
+    assert grid["p"] == order
     assert grid["richardson"] is None
     assert grid["gci_fine"] is None
-    assert grid["passed"]
+    assert grid["fine_change"] <= 0.02
+    assert not grid["passed"]
+    assert result["verdict"] == "INCONCLUSIVE"
+
+
+def test_mesh_run_in_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr(check_q12, "LOCK_TIMEOUT_S", 0.01)
+    with (tmp_path / ".run.lock").open("wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mesh = check_q12.load_mesh(tmp_path)
+    assert mesh == {"error": "run in progress"}
+    result = score({"1": mesh})
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "run in progress" in check_q12.markdown(result)
+
+
+def test_mesh_read_holds_shared_lock(tmp_path, monkeypatch):
+    def read_mesh(folder):
+        with (folder / ".run.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return {"nodes": 1}
+
+    monkeypatch.setattr(check_q12, "read_mesh", read_mesh)
+    assert check_q12.load_mesh(tmp_path) == {"nodes": 1}
+    with (tmp_path / ".run.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_settle_uses_last_sixty_intervals():

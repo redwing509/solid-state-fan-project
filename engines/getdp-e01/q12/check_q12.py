@@ -2,16 +2,20 @@
 """Score the three Q-12 meshes against the frozen preregistration."""
 
 import argparse
+import fcntl
 import json
 import math
 from pathlib import Path
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from getdp_tables import floats_in, node_count
 
 LEVELS = {"1": "ff_f1", "0.5": "ff_f0p5", "0.25": "ff_f0p25"}
 STEPS = 600
+LOCK_TIMEOUT_S = 1.0
+LOCK_RETRY_S = 0.05
 M1, M2 = 1.4402296e-2, 1.4597352e-2
 CURRENT = 2.2987955e-5
 RATIO = 0.98663
@@ -44,7 +48,7 @@ def refinement(coarse, medium, fine):
     change = relative(second, fine)
     return dict(p=p, richardson=richardson, gci_fine=gci,
                 oscillatory=oscillatory, spread=spread, fine_change=change,
-                passed=(change <= 0.02 and (gci is None or gci <= 0.05)
+                passed=(change <= 0.02 and (p is None or (gci is not None and gci <= 0.05))
                         and (not oscillatory or spread <= 0.03)))
 
 
@@ -97,28 +101,48 @@ def final(folder, name, width=1):
 
 def load_mesh(folder):
     try:
-        runtime = float((folder / "run_complete").read_text())
-        nodes = node_count((folder / "mesh_info.txt").read_text())
-        if not nodes or not math.isfinite(runtime):
-            raise ValueError("Invalid mesh or run metadata")
-        fx, fy, _ = final(folder, "F_vol", 3)
-        mst_x, mst_y, _ = final(folder, "F_MST", 3)
-        boundaries = {}
-        for idx, name in enumerate(("wire", "plate", "inlet", "outlet", "symmetry"), 1):
-            tx, ty, _ = final(folder, f"F_MST_{idx}", 3)
-            boundaries[name] = dict(mst_x=tx, mst_y=ty,
-                                    current_out=final(folder, f"I_boundary_{idx}"),
-                                    flux_y=final(folder, f"F_flux_y_{idx}"))
-        current = [row[0] for row in table(folder / "monitor_I.dat", 1)]
-        charge = [row[0] for row in table(folder / "monitor_Q.dat", 1)]
-        return dict(nodes=nodes, runtime_s=runtime, fx=fx, fy=fy,
-                    mst_x=mst_x, mst_y=mst_y, flux_y=final(folder, "F_flux_y"),
-                    i_wire=final(folder, "I_vol"), q=final(folder, "Q_rho"),
-                    i_wire_boundary=final(folder, "I_wire_boundary"),
-                    current_out=final(folder, "I_boundary"), boundaries=boundaries,
-                    settle_i=settle_change(current), settle_q=settle_change(charge))
+        lock_path = folder / ".run.lock"
+        try:
+            lock = lock_path.open("rb")
+        except FileNotFoundError:
+            lock = lock_path.open("ab")
+        with lock:
+            deadline = time.monotonic() + LOCK_TIMEOUT_S
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return {"error": "run in progress"}
+                    time.sleep(min(LOCK_RETRY_S, remaining))
+            return read_mesh(folder)
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
+
+
+def read_mesh(folder):
+    runtime = float((folder / "run_complete").read_text())
+    nodes = node_count((folder / "mesh_info.txt").read_text())
+    if not nodes or not math.isfinite(runtime):
+        raise ValueError("Invalid mesh or run metadata")
+    fx, fy, _ = final(folder, "F_vol", 3)
+    mst_x, mst_y, _ = final(folder, "F_MST", 3)
+    boundaries = {}
+    for idx, name in enumerate(("wire", "plate", "inlet", "outlet", "symmetry"), 1):
+        tx, ty, _ = final(folder, f"F_MST_{idx}", 3)
+        boundaries[name] = dict(mst_x=tx, mst_y=ty,
+                                current_out=final(folder, f"I_boundary_{idx}"),
+                                flux_y=final(folder, f"F_flux_y_{idx}"))
+    current = [row[0] for row in table(folder / "monitor_I.dat", 1)]
+    charge = [row[0] for row in table(folder / "monitor_Q.dat", 1)]
+    return dict(nodes=nodes, runtime_s=runtime, fx=fx, fy=fy,
+                mst_x=mst_x, mst_y=mst_y, flux_y=final(folder, "F_flux_y"),
+                i_wire=final(folder, "I_vol"), q=final(folder, "Q_rho"),
+                i_wire_boundary=final(folder, "I_wire_boundary"),
+                current_out=final(folder, "I_boundary"), boundaries=boundaries,
+                settle_i=settle_change(current), settle_q=settle_change(charge))
 
 
 def json_safe(value):
@@ -137,7 +161,8 @@ def markdown(result):
     ]
     for level, mesh in result["meshes"].items():
         if "error" in mesh:
-            lines.append(f"| {level} | unavailable | | | | | | | | |")
+            status = "run in progress" if mesh["error"] == "run in progress" else "unavailable"
+            lines.append(f"| {level} | {status} | | | | | | | | |")
             continue
         numbers = [f"{mesh[key]:.7g}" for key in ("fx", "fy", "mst_y", "flux_y", "i_wire")]
         numbers += [f"{mesh[key]:.4%}" for key in ("settle_i", "settle_q")]
