@@ -1,0 +1,56 @@
+# Collector electrode geometry (mesh holes, rings, grids) (checked)
+
+Dec 7, 2026 research output, reviewed by the vps3 OpenBot final check on 14 Dec 2026: **PASS WITH FLAGS**.
+
+## Summary
+
+A central hole in a mesh collector gave lower current and higher average ionic-wind velocity, hence higher energy conversion efficiency; ring-collector propulsion rose with collector diameter and fell with height; grid collectors reached thrust density up to 7.03 N/m² at 20 kV and thrust-to-weight ratio up to 9.51.
+
+## Verified findings
+
+- **1. Study on the Influence of Central Hole Diameter in a Wire Mesh Electrode on Ionic Wind Characteristics — Effect of central-hole diameter D in the mesh collector electrode (needle-to-mesh, negative corona) on ionic-wind maximum velocity u_max**
+  - Quote: "When the normal distance was 5 mm, the absolute distance for the plain mesh (without a central hole) was 5 mm, whereas for the mesh with a diameter of the central hole of 20 mm, the absolute distance was 11.2 mm. Thus, the corona current with a diameter of the central hole of 20 mm was less than one-third of the plain mesh, ultimately resulting in a lower maximum velocity. ... The maximum velocity increased with a decreasing diameter of the central hole. ... (aside from a normal distance of 5 mm) the maximum velocity obtained with the same applied voltage was higher when the central hole on the mesh electrode was made, regardless of the size of the central hole and absolute distance, compared to the maximum velocity of the plain mesh."
+  - Conditions: Micromachines 2023, 14(8), 1614; 16 August 2023. needle-to-mesh; polycarbonate ionic-wind generator inner diameter 40 mm; tungsten needle discharge electrode; stainless steel mesh with central hole made by laser cutting, connected to power-supply ground; negative voltage to needle via negative DC power supply (Convertech, Gyenggi-do, Republic of Korea, SHV120R-20 kV N); current with multi-meter (Sanwa, Tampa, FL, USA, CD771); hot-wire anemometer (TSI, Shoreview, MN, USA, 9565-P) 25 mm from outlet in x direction; normal distance d = 5 mm, 10 mm, 15 mm, or 20 mm; central-hole diameter D = 0 mm (without central hole), 5 mm, 10 mm, 15 mm, and 20 mm; temperature (299.8 +/- 1.6) K; relative humidity (18.3 +/- 3.2)%; each experiment repeated five times; pressure: corona discharge in gas at atmospheric pressure (Introduction); applied voltage varied (e.g. V = 5 kV in Figure 7); supply rated 20 kV
+  - Opened: full text (MDPI html opened this turn; identical official PMC copy PMC10456956 / PMID 37630150 also opened)
+  - Limits: at normal distance 5 mm, the 20 mm central hole gives LOWER maximum velocity (current < one-third of plain mesh); Discussion: mesh causes large pressure drop/frictional loss reducing ionic-wind momentum and 'the fundamental structural limitation remains unsolved'; onset-voltage relation V0 = 1.72 Exp(42.0 * L) printed as model
+  - Source: [Han Seo Ko](https://www.mdpi.com/2072-666X/14/8/1614)
+- **2. Study on the Influence of Central Hole Diameter in a Wire Mesh Electrode on Ionic Wind Characteristics — Effect of central-hole diameter D and normal distance d on energy conversion efficiency of needle-to-mesh ionic-wind generator**
+  - Quote: "The presence of the central hole, regardless of its diameter, resulted in a lower current and higher average velocity of the ionic wind compared to the design lacking a central hole; this led to higher energy conversion efficiency. ... The optimal conditions for the highest conversion efficiency were a normal distance of 5 mm and a central hole diameter of 20 mm, which corresponded to the largest radial movement of the charged particle."
+  - Conditions: as entry 1: Micromachines 2023, 14(8), 1614; 16 August 2023; d = 5/10/15/20 mm; D = 0/5/10/15/20 mm; (299.8 +/- 1.6) K; (18.3 +/- 3.2)% RH; atmospheric pressure
+  - Opened: full text (MDPI html opened this turn; identical official PMC copy PMC10456956 / PMID 37630150 also opened)
+  - Limits: as the diameter of the central hole decreased and the distance between the electrodes increased, the ratio between the average and maximum velocity decreased; cited comparison (ring electrode, same voltage potential) gave a 2.5-times increase in conversion efficiency vs standard needle-to-mesh
+  - Source: [Han Seo Ko](https://www.mdpi.com/2072-666X/14/8/1614)
+- **3. Effects of collector electrode height and diameter on the ionic wind propulsion in the needle-to ring configuration — Effect of collector ring radius/diameter and height on ionic-wind propulsion in needle-to-ring configuration (bachelor graduation project)**
+  - Quote: "As the radius of the collector increase the propulsion increase. As the height of the collector increase the propulsion decrease. ... The study shows that the propulsion is directly proportional with the diameter of the collector and inversely proportional with its height. ... The value of the exponent obtained from the fitting averaged over all geometrical configurations studied is 2.34 +/- 0.8.."
+  - Conditions: no journal, DOI, or year printed on page. copper needle electrode connected to negative polarity of a high tension variable power supply; grounded aluminum ring thickness 0.1 cm; sensitive electronic digital balance with 0.0001 gm precision; distance between needle tip and center of ring electrode fixed at 0.5 cm; collector diameters (7.31 cm, 6.5 cm, 6 cm, 5 cm, 4.3 cm); ring heights (7.11 cm, 5.9 cm, 4.9 cm, 3.5 cm, 0.9 cm); ionic wind flows from needle to collector (ring); air at atmospheric pressure mentioned in corona section (general, not as a test condition); temperature not printed; voltage value not printed (high tension variable power supply)
+  - Opened: full text (PDF opened this turn)
+  - Limits: no journal/DOI/year printed on title page (step-01 NOT FOUND confirmed); title page prints 'Collage of science' (sic); Conclusions also state propulsion is power-law related to applied voltage and (approximated theory) quadratic in discharge voltage; extraction rendering dropped the '+'/'±' glyph in one line ('2.34 0.8'; '2.34 +/- 0.8' present in the introduction/results rendering)
+  - Source: [By Bakr M. Albakri; Supervised by Ass.prof. Yasser A. Al-jawaady (University of Mosul, Collage of science [sic], Department of physics)](https://uomosul.edu.iq/public/files/datafolder_3066/_20211102_072149_480.pdf)
+- **4. Atmospheric electroaerodynamic thrusters with grid collectors — Grid collector electrodes (spatial density and wire diameter) effect on EAD thruster thrust density and thrust-to-weight ratio**
+  - Quote: "thrust density, achieving a maximum of 7.03 N/m^2 at 20 kV of applied voltage, and thrust-to-weight ratio, reaching a maximum value of 9.51. ... from 6.4 N/m^2 down to 4.3 N/m^2. ... An optimal range between 0.04 and 0.08 was determined. ... leading to an improvement by a factor of 2.14 (for Configuration I). ... without compromising the propulsive efficiency typical of traditional EAD thrusters."
+  - Conditions: Scientific Reports volume 15, Article number: 41513 (2025); published 24 November 2025; fixed gap d of 20 mm between the two electrode planes; applied voltage 20 kV (high-voltage power supply Vs capable of delivering up to 20 +/- 0.03 kV); three wire diameters (0.03, 0.1 and 0.2 mm); densities limited to less than 0.16; thrust measured using a high-precision balance with accuracy of 0.1 mN and full-scale capacity of 40 N; gap d, applied voltage (equal to 20 kV) and frontal area A kept constant
+  - Opened: full text (Nature html opened this turn)
+  - Limits: densities limited to less than 0.16 (wire-intersection contribution to frontal area: maximum error below 4%, stated negligible); maximum thrust-density figures reported at 20 kV only; study focuses on geometries confined within the electrode planes
+  - Source: [Raffaello Terenzi, Stefano Trovato, Davide Usuelli & Marco Belan](https://www.nature.com/articles/s41598-025-25308-6)
+- **5. 多针-网电极离子风激励器推力与推功比的实验研究 / Experimental study on the thrust and the ratio of thrust to power of multi-points/grid ionic wind exciter — Thrust of 19-points-grid and 31-points-grid ionic-wind exciters; factors: point-grid gap, point spacing, point tip curvature radius, corona voltage/current**
+  - Quote: UNKNOWN - the opened page carries the abstract only; it reports no numerical measured results (fragments: 'The thrust of ionic wind exciters in 19 points-grid and 31 points-grid electrodes configurations was measured in this paper by means of air suspension test platform without friction ... the gap of point-grid electrodes, the spacing between points, the curvature radius of the point, and the voltage, current of corona discharge, all of which may affect the thrust character ...'); full-text PDF preview blocked"
+  - Conditions: Acta Physica Sinica, 2013, null(7): 284-290; doi 10.7498/aps.62.075205; 刊出日期: 2013-04-15; 19 points-grid and 31 points-grid electrode configurations; thrust measured by air suspension test platform without friction; factors: gap of point-grid electrodes, spacing between points, curvature radius of the point, voltage and current of corona discharge; no numerical voltage/pressure/temperature values printed in abstract
+  - Opened: abstract only (cpsjournals.cn page opened this turn; full-text PDF preview blocked)
+  - Limits: no measured values in abstract; full text not accessible, so all numerical measured results are UNKNOWN for this source
+  - Source: [王维, 杨兰均?, 高洁, 刘帅 (the '?' after 杨兰均 is printed on the page)](https://www.cpsjournals.cn/article/doi/10.7498/aps.62.075205)
+
+## Review flags (vps3 OpenBot final check, 14 Dec 2026)
+
+**## Contradictions**
+- Inside the extract: none material. Entry 5 is internally consistent (explicitly marks measured values UNKNOWN/abstract-only).
+- Extract vs. sources: no numeric/unit/condition contradiction found in the quoted claims checked. Minor textual issues only (see below).
+**## Citation problems**
+- Entry 1/2 (MDPI): extract lists author as “Han Seo Ko” only; the article page lists Ji Hong Chung, Dong Kee Sohn, Han Seo Ko (Sohn/Ko corresponding). Citation metadata in extract is incomplete.
+- Entry 3 (Mosul): no journal/DOI/year printed on the source (already disclosed). Title page has “Collage of science” (sic) and garbled glyphs; exponent appears as `2.340.8` / `2.34 ±0.8`-like broken glyph in extraction, not a clean `+/-` string. Extract disclosed this.
+- Entry 4 (Nature): metadata matches; correction exists (03 Apr 2026) and is disclosed.
+- Entry 5 (CPS): volume shown as `null(7)` on the page (odd but faithful to source). English-name transliteration not printed on the page; Chinese names are.
+**## Scope**
+- Each entry’s described population/setup matches the cited source (needle-to-mesh lab ionic-wind generator; Mosul needle-to-ring bachelor project; EAD grid-collector thruster; multi-points/grid exciter abstract).
+- Entry 3 is appropriately bounded as a bachelor graduation project with no journal/DOI/year; extract does not overclaim peer-review status.
+- Entry 5 correctly limits to abstract-level information (no numerical results claimed).
+- Entry 4’s headline numbers are reported at 20 kV / stated configuration context, which matches the source.
